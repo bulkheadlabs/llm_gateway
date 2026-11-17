@@ -1,0 +1,38 @@
+# Copy to config.yaml and adjust. Provider API keys are read from the
+# environment variables named by api_key_env; never put keys in this file.
+
+server:
+  port: 8081
+  admin_user: "admin"
+  admin_password: "changeme"   # change before exposing /admin
+  db_path: "./gateway.db"
+  max_body_bytes: 1048576      # 1 MiB request body limit
+
+providers:
+  openai:
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "OPENAI_API_KEY"
+    timeout_seconds: 30
+  groq:
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    timeout_seconds: 15
+  local_ollama:
+    base_url: "http://localhost:11434/v1"
+    api_key_env: ""            # empty = no Authorization header
+    timeout_seconds: 60
+
+model_routes:
+  fast-classifier:
+    primary: { provider: "groq", model: "llama-3.1-8b-instant", input_cost_per_1m: 0.05, output_cost_per_1m: 0.08 }
+    fallbacks:
+      - { provider: "openai", model: "gpt-4o-mini", input_cost_per_1m: 0.15, output_cost_per_1m: 0.60 }
+      - { provider: "local_ollama", model: "qwen2.5:7b", input_cost_per_1m: 0.00, output_cost_per_1m: 0.00 }
+
+virtual_keys:
+  - name: "support-bot-prod"
+    key: "sk-gw-support-001"
+    allowed_models: ["fast-classifier"]
+    max_daily_usd: 5.00
+    pii_redaction: true
+    cache_ttl_seconds: 3600
