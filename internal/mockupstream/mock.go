@@ -36,6 +36,9 @@ type Server struct {
 	ChunkInterval time.Duration
 	// SlowDelay is how long "slow" mode waits before responding (default 2s).
 	SlowDelay time.Duration
+	// ChunkSize, when > 0, streams the reply in pieces of this many bytes
+	// instead of word by word (useful to split tokens across chunks).
+	ChunkSize int
 
 	mu    sync.Mutex
 	calls int
@@ -190,6 +193,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	words := strings.SplitAfter(reply, " ")
+	if s.ChunkSize > 0 {
+		words = nil
+		for rest := reply; rest != ""; {
+			n := min(s.ChunkSize, len(rest))
+			words = append(words, rest[:n])
+			rest = rest[n:]
+		}
+	}
 	for i, word := range words {
 		if i > 0 && s.ChunkInterval > 0 {
 			select {

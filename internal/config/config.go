@@ -84,6 +84,7 @@ type VirtualKey struct {
 	AllowedModels   []string `yaml:"allowed_models"`
 	MaxDailyUSD     float64  `yaml:"max_daily_usd"`
 	PIIRedaction    bool     `yaml:"pii_redaction"`
+	PIIRestore      bool     `yaml:"pii_restore"`
 	CacheTTLSeconds int      `yaml:"cache_ttl_seconds"`
 }
 
@@ -234,6 +235,9 @@ func (c *Config) Validate(getenv func(string) string) error {
 		}
 		if k.MaxDailyUSD < 0 {
 			add("virtual key %q: max_daily_usd must not be negative", label)
+		}
+		if k.PIIRestore && !k.PIIRedaction {
+			add("virtual key %q: pii_restore requires pii_redaction", label)
 		}
 		if k.CacheTTLSeconds < 0 {
 			add("virtual key %q: cache_ttl_seconds must not be negative", label)

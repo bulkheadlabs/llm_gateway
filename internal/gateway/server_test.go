@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	clientKey   = "sk-gw-test-001"
-	upstreamKey = "sk-upstream-secret"
+	clientKey     = "sk-gw-test-001"
+	piiRedactKey  = "sk-gw-pii-redact"
+	piiRestoreKey = "sk-gw-pii-restore"
+	upstreamKey   = "sk-upstream-secret"
 )
 
 type env struct {
@@ -29,6 +31,11 @@ type env struct {
 }
 
 func setup(t *testing.T, mock *mockupstream.Server) *env {
+	t.Helper()
+	return setupWithLog(t, mock, io.Discard)
+}
+
+func setupWithLog(t *testing.T, mock *mockupstream.Server, logOut io.Writer) *env {
 	t.Helper()
 	if mock == nil {
 		mock = &mockupstream.Server{}
@@ -56,6 +63,15 @@ virtual_keys:
   - name: test-key
     key: ` + clientKey + `
     allowed_models: [fast, local, slow-route, down-route, nousage]
+  - name: pii-redact
+    key: ` + piiRedactKey + `
+    allowed_models: [fast, nousage]
+    pii_redaction: true
+  - name: pii-restore
+    key: ` + piiRestoreKey + `
+    allowed_models: [fast]
+    pii_redaction: true
+    pii_restore: true
 `
 	cfg, err := config.Parse([]byte(yaml), func(k string) string {
 		if k == "MOCK_KEY" {
@@ -68,7 +84,7 @@ virtual_keys:
 	}
 	calls := make(chan *gateway.Call, 16)
 	srv := gateway.New(cfg,
-		gateway.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		gateway.WithLogger(slog.New(slog.NewJSONHandler(logOut, nil))),
 		gateway.WithObserver(func(c *gateway.Call) { calls <- c }),
 	)
 	gw := httptest.NewServer(srv.Handler())

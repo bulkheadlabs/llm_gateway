@@ -16,6 +16,7 @@ import (
 	"github.com/xjj1/llm_gateway/internal/auth"
 	"github.com/xjj1/llm_gateway/internal/config"
 	"github.com/xjj1/llm_gateway/internal/openai"
+	"github.com/xjj1/llm_gateway/internal/pii"
 	"github.com/xjj1/llm_gateway/internal/router"
 )
 
@@ -35,6 +36,11 @@ type Call struct {
 	Req              *openai.ChatRequest
 	Route            config.Route
 	ClientWantsUsage bool
+
+	// Redactions counts PII replacements per kind (never the values).
+	Redactions map[pii.Kind]int
+	// Hooks transform the upstream response (e.g. PII restore).
+	Hooks router.Hooks
 
 	Result    router.Result
 	Status    int
@@ -62,7 +68,8 @@ type Server struct {
 // Option configures a Server.
 type Option func(*Server)
 
-// WithStages appends pipeline stages, run in order before the upstream call.
+// WithStages appends pipeline stages after the built-in ones (PII redaction),
+// run in order before the upstream call.
 func WithStages(stages ...Stage) Option {
 	return func(s *Server) { s.stages = append(s.stages, stages...) }
 }
@@ -80,6 +87,7 @@ func New(cfg *config.Config, opts ...Option) *Server {
 		keys:   auth.NewKeys(cfg.VirtualKeys),
 		router: router.New(cfg),
 		log:    slog.Default(),
+		stages: []Stage{RedactPII},
 	}
 	for _, o := range opts {
 		o(s)
@@ -201,7 +209,10 @@ func (s *Server) run(c *Call) error {
 
 // forward is the terminal stage: send to the route's primary target.
 func (s *Server) forward(c *Call) error {
-	res, err := s.router.Forward(c.Ctx, c.W, c.Req, *c.Route.Primary, c.ClientWantsUsage)
+	res, err := s.router.Forward(c.Ctx, c.W, c.Req, *c.Route.Primary, router.Options{
+		ClientWantsUsage: c.ClientWantsUsage,
+		Hooks:            c.Hooks,
+	})
 	c.Result = res
 	if res.Committed {
 		c.Status = res.Status
@@ -238,6 +249,9 @@ func (s *Server) finish(c *Call) {
 			"completion_tokens", c.Result.Usage.CompletionTokens,
 			"usage_estimated", c.Result.Estimated,
 		)
+	}
+	if n := c.RedactionTotal(); n > 0 {
+		attrs = append(attrs, "redactions", n)
 	}
 	if c.ErrorCode != "" {
 		attrs = append(attrs, "error_code", c.ErrorCode)

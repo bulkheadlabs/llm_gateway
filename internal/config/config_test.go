@@ -111,6 +111,16 @@ func TestLoadFromFile(t *testing.T) {
 	}
 }
 
+func TestExampleConfigIsValid(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"), fullEnv)
+	if err != nil {
+		t.Fatalf("config.example.yaml no longer loads: %v", err)
+	}
+	if k := cfg.VirtualKeys[0]; !k.PIIRedaction || k.PIIRestore {
+		t.Errorf("example key PII flags = redaction %v restore %v", k.PIIRedaction, k.PIIRestore)
+	}
+}
+
 func TestValidationFailures(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -168,6 +178,13 @@ func TestValidationFailures(t *testing.T) {
 				return strings.Replace(s, `allowed_models: ["fast-classifier"]`, `allowed_models: ["gpt-4o"]`, 1)
 			},
 			wantErr: []string{`unknown route "gpt-4o"`},
+		},
+		{
+			name: "restore without redaction",
+			mutate: func(s string) string {
+				return strings.Replace(s, "pii_redaction: true", "pii_redaction: false\n    pii_restore: true", 1)
+			},
+			wantErr: []string{"pii_restore requires pii_redaction"},
 		},
 		{
 			name: "bad base url",
