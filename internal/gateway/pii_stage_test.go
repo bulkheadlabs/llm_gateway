@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/xjj1/llm_gateway/internal/mockupstream"
-	"github.com/xjj1/llm_gateway/internal/pii"
+	"github.com/velocebackend/llm_gateway/internal/mockupstream"
+	"github.com/velocebackend/llm_gateway/internal/pii"
 )
 
 // syncBuffer is a goroutine-safe log sink.

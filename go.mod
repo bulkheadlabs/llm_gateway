@@ -1,4 +1,4 @@
-module github.com/xjj1/llm_gateway
+module github.com/velocebackend/llm_gateway
 
 go 1.27.2
 

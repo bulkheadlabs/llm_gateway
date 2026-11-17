@@ -13,11 +13,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/xjj1/llm_gateway/internal/auth"
-	"github.com/xjj1/llm_gateway/internal/config"
-	"github.com/xjj1/llm_gateway/internal/openai"
-	"github.com/xjj1/llm_gateway/internal/pii"
-	"github.com/xjj1/llm_gateway/internal/router"
+	"github.com/velocebackend/llm_gateway/internal/auth"
+	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/velocebackend/llm_gateway/internal/openai"
+	"github.com/velocebackend/llm_gateway/internal/pii"
+	"github.com/velocebackend/llm_gateway/internal/router"
 )
 
 // statusClientClosed is logged when the client disconnects before a response.

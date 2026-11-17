@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/xjj1/llm_gateway/internal/openai"
+	"github.com/velocebackend/llm_gateway/internal/openai"
 )
 
 // Mapping links placeholders to the original values for one request.

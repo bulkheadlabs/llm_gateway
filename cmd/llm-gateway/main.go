@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/xjj1/llm_gateway/internal/config"
-	"github.com/xjj1/llm_gateway/internal/gateway"
+	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/velocebackend/llm_gateway/internal/gateway"
 )
 
 func main() {

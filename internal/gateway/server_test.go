@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xjj1/llm_gateway/internal/config"
-	"github.com/xjj1/llm_gateway/internal/gateway"
-	"github.com/xjj1/llm_gateway/internal/mockupstream"
-	"github.com/xjj1/llm_gateway/internal/openai"
+	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/velocebackend/llm_gateway/internal/gateway"
+	"github.com/velocebackend/llm_gateway/internal/mockupstream"
+	"github.com/velocebackend/llm_gateway/internal/openai"
 )
 
 const (

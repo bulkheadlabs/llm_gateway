@@ -14,8 +14,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/xjj1/llm_gateway/internal/config"
-	"github.com/xjj1/llm_gateway/internal/openai"
+	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/velocebackend/llm_gateway/internal/openai"
 )
 
 // maxUpstreamBody caps how much of a non-streaming upstream body is buffered.
