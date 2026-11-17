@@ -2,8 +2,8 @@
 /bin/
 /dist/
 *.exe
-llm-gateway
-mock-upstream
+/llm-gateway
+/mock-upstream
 
 # SQLite databases
 *.db
