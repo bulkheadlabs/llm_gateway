@@ -1,0 +1,25 @@
+# Binaries & build output
+/bin/
+/dist/
+*.exe
+llm-gateway
+mock-upstream
+
+# SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Local config & secrets
+.env
+config.yaml
+
+# Go
+/vendor/
+coverage.out
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
