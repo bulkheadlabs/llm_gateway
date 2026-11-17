@@ -14,9 +14,16 @@ ML), deterministic (so cache keys are stable), and safe to log (no raw values pe
 - **Validation beyond regex.**
   - Cards: 13–19 digits allowing spaces/dashes, must pass Luhn.
   - SSN: `AAA-GG-SSSS`, rejecting area `000`, `666`, `9xx`, group `00`, serial `0000`.
-  - Secrets: known prefixes (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `xox[bap]-`, `AKIA`, `AIza`,
-    `Bearer <token>`, JWT `eyJ...`) OR any token ≥ 24 chars of `[A-Za-z0-9_\-]` with Shannon
-    entropy ≥ 3.5 bits/char containing both letters and digits.
+  - Secrets: known prefixes (`sk-`, `sk-ant-`, `gh[pousr]_`, `xox[abprs]-`, `AKIA`, `AIza`,
+    `Bearer <token>` (only the token is redacted), JWT `eyJ...`) OR any maximal run ≥ 24 chars
+    of `[A-Za-z0-9_\-]` that contains upper case, lower case and digits, has Shannon entropy
+    ≥ 3.5 bits/char, and switches character class on ≥ 40% of adjacent pairs. The class-switch
+    rule keeps identifiers such as `getUserByIdAndStatusV2` or `OAuth2TokenRefreshHandlerV2`
+    from being treated as secrets; UUIDs and hex-only strings (git SHAs, hashes) are excluded.
+- **Performance.** Class-led regexes over the whole prompt cost a regex attempt per byte, so
+  emails are anchored on `@`, generic tokens are hand-scanned, `Bearer` is pre-checked
+  case-insensitively, and card/SSN/phone regexes only run over short numeric segments with
+  enough digits. Measured on a 4 KiB prompt: ~70 µs with PII, ~31 µs without.
 - **Deterministic numbering per request.** Placeholders are numbered per category in order of first
   appearance across all messages; the same original value always maps to the same placeholder
   within a request. This makes the redacted payload — and therefore the cache key — identical for
@@ -28,7 +35,11 @@ ML), deterministic (so cache keys are stable), and safe to log (no raw values pe
   that could still begin a placeholder (max placeholder length ~12 chars); flush the remainder on
   the next chunk or at stream end. Emitted chunks keep the upstream chunk JSON shape with only
   `delta.content` rewritten.
-- **Restore default off.** `pii_restore` defaults to `false`; enabling it is an explicit per-key choice.
+- **Restore default off.** `pii_restore` defaults to `false`; enabling it is an explicit per-key
+  choice, and config validation rejects `pii_restore: true` without `pii_redaction: true`.
+- **Response hooks.** Restoration plugs into the router as response hooks (`Hooks.Body` for JSON,
+  `Hooks.Stream` for SSE). Usage accounting still reads the original upstream bytes; chunks
+  without content pass through byte-for-byte.
 
 ## Risks / Trade-offs
 - False positives on long IDs/hashes in the secret detector → entropy + mixed-class rule and an

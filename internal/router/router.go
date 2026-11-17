@@ -62,12 +62,35 @@ type Result struct {
 	Committed bool
 }
 
+// StreamHook rewrites streamed chunks on their way to the client.
+type StreamHook interface {
+	// Chunk returns the payload to send in place of an SSE data payload.
+	Chunk(payload []byte) []byte
+	// Final returns extra payloads to send before the stream terminates.
+	Final() [][]byte
+}
+
+// Hooks transform successful upstream responses before the client sees
+// them. Usage accounting always reads the original upstream bytes.
+type Hooks struct {
+	Body   func([]byte) []byte // non-streaming 200 response body
+	Stream StreamHook          // streaming 200 response chunks
+}
+
+// Options tune one Forward call.
+type Options struct {
+	// ClientWantsUsage keeps the final usage-only stream chunk; otherwise the
+	// gateway consumes it (it always asks the upstream for usage).
+	ClientWantsUsage bool
+	Hooks            Hooks
+}
+
 // Forward sends req to target and writes the upstream response to w.
 //
 // If the returned error is an *openai.APIError and Result.Committed is false,
 // the caller should write it to the client. Errors after commit (for example a
 // stream interrupted mid-way) are informational only.
-func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, target config.Target, clientWantsUsage bool) (Result, error) {
+func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, target config.Target, opts Options) (Result, error) {
 	res := Result{Target: target}
 	p, ok := r.providers[target.Provider]
 	if !ok {
@@ -124,12 +147,12 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 	h.Set("X-Gateway-Model", target.Model)
 
 	if !up.Stream || resp.StatusCode != http.StatusOK {
-		return r.forwardBuffered(ctx, w, req, resp, res)
+		return r.forwardBuffered(ctx, w, req, resp, res, opts.Hooks.Body)
 	}
-	return r.forwardStream(w, req, resp, res, clientWantsUsage)
+	return r.forwardStream(w, req, resp, res, opts)
 }
 
-func (r *Router) forwardBuffered(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, resp *http.Response, res Result) (Result, error) {
+func (r *Router) forwardBuffered(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, resp *http.Response, res Result, transform func([]byte) []byte) (Result, error) {
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBody))
 	if err != nil {
 		return res, transportError(ctx, res.Target, err)
@@ -146,6 +169,9 @@ func (r *Router) forwardBuffered(ctx context.Context, w http.ResponseWriter, req
 			res.Usage = estimate(req, completion)
 			res.Estimated = true
 		}
+		if transform != nil {
+			data = transform(data)
+		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	res.Committed = true
@@ -153,7 +179,8 @@ func (r *Router) forwardBuffered(ctx context.Context, w http.ResponseWriter, req
 	return res, err
 }
 
-func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, resp *http.Response, res Result, clientWantsUsage bool) (Result, error) {
+func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, resp *http.Response, res Result, opts Options) (Result, error) {
+	hook := opts.Hooks.Stream
 	flusher, _ := w.(http.Flusher)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -170,17 +197,39 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 		gotUsage        bool
 		event           [][]byte
 		writeErr        error
+		finalized       bool
 	)
+	write := func(b []byte) {
+		if writeErr == nil {
+			_, writeErr = w.Write(b)
+		}
+	}
+	// finalize sends the hook's held-back payloads, once, before the stream ends.
+	finalize := func() {
+		if hook == nil || finalized {
+			return
+		}
+		finalized = true
+		for _, p := range hook.Final() {
+			write([]byte("data: "))
+			write(p)
+			write([]byte("\n\n"))
+		}
+	}
 	emit := func() {
 		if len(event) == 0 {
 			return
 		}
 		lines := event
 		event = nil
-		suppress := false
+		suppress, done := false, false
 		for _, line := range lines {
 			payload, ok := dataPayload(line)
-			if !ok || bytes.Equal(payload, []byte("[DONE]")) {
+			if !ok {
+				continue
+			}
+			if bytes.Equal(payload, []byte("[DONE]")) {
+				done = true
 				continue
 			}
 			var chunk openai.ChatChunk
@@ -193,25 +242,28 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 			if chunk.Usage != nil {
 				res.Usage = *chunk.Usage
 				gotUsage = true
-				if !clientWantsUsage && len(chunk.Choices) == 0 {
+				if !opts.ClientWantsUsage && len(chunk.Choices) == 0 {
 					suppress = true
 				}
 			}
+		}
+		if done {
+			finalize()
 		}
 		if suppress || writeErr != nil {
 			return
 		}
 		for _, line := range lines {
-			if _, err := w.Write(line); err != nil {
-				writeErr = err
-				return
+			if payload, ok := dataPayload(line); ok && hook != nil && !bytes.Equal(payload, []byte("[DONE]")) {
+				write([]byte("data: "))
+				write(hook.Chunk(payload))
+				write([]byte("\n"))
+				continue
 			}
+			write(line)
 		}
-		if _, err := w.Write([]byte("\n")); err != nil {
-			writeErr = err
-			return
-		}
-		if flusher != nil {
+		write([]byte("\n"))
+		if writeErr == nil && flusher != nil {
 			flusher.Flush()
 		}
 	}
@@ -241,6 +293,10 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 		}
 	}
 	emit()
+	finalize()
+	if writeErr == nil && flusher != nil {
+		flusher.Flush()
+	}
 
 	if !gotUsage {
 		res.Usage = estimate(req, completionBytes)

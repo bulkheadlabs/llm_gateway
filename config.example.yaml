@@ -34,5 +34,6 @@ virtual_keys:
     key: "sk-gw-support-001"
     allowed_models: ["fast-classifier"]
     max_daily_usd: 5.00
-    pii_redaction: true
+    pii_redaction: true        # mask emails, phones, cards, SSNs, secrets before forwarding
+    pii_restore: false         # put original values back into the response (requires pii_redaction)
     cache_ttl_seconds: 3600
