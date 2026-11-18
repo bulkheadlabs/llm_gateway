@@ -17,8 +17,11 @@ const (
 	DefaultPort           = 8081
 	DefaultDBPath         = "./gateway.db"
 	DefaultTimeoutSeconds = 30
-	DefaultMaxBodyBytes   = 1 << 20 // 1 MiB
-	VirtualKeyPrefix      = "sk-gw-"
+	// DefaultConnectTimeoutSeconds bounds establishing the TCP connection, so
+	// an unreachable provider fails over quickly.
+	DefaultConnectTimeoutSeconds = 5
+	DefaultMaxBodyBytes          = 1 << 20 // 1 MiB
+	VirtualKeyPrefix             = "sk-gw-"
 )
 
 // Config is the root of config.yaml.
@@ -43,6 +46,8 @@ type Provider struct {
 	BaseURL        string `yaml:"base_url"`
 	APIKeyEnv      string `yaml:"api_key_env"`
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	// ConnectTimeoutSeconds bounds connecting to the provider (default 5).
+	ConnectTimeoutSeconds int `yaml:"connect_timeout_seconds"`
 	// StreamUsage (default true) makes the gateway add
 	// stream_options.include_usage to streaming requests. Set it to false for
 	// providers that reject the field; usage is then estimated unless the
@@ -61,6 +66,11 @@ func (p Provider) Timeout() time.Duration {
 	return time.Duration(p.TimeoutSeconds) * time.Second
 }
 
+// ConnectTimeout returns the provider's connect timeout as a duration.
+func (p Provider) ConnectTimeout() time.Duration {
+	return time.Duration(p.ConnectTimeoutSeconds) * time.Second
+}
+
 // RequestsStreamUsage reports whether streaming requests to this provider ask
 // for a final usage chunk.
 func (p Provider) RequestsStreamUsage() bool {
@@ -73,6 +83,11 @@ type Target struct {
 	Model           string  `yaml:"model"`
 	InputCostPer1M  float64 `yaml:"input_cost_per_1m"`
 	OutputCostPer1M float64 `yaml:"output_cost_per_1m"`
+}
+
+// CostUSD prices a request at this target's per-1M token prices.
+func (t Target) CostUSD(promptTokens, completionTokens int) float64 {
+	return (float64(promptTokens)*t.InputCostPer1M + float64(completionTokens)*t.OutputCostPer1M) / 1e6
 }
 
 // Route maps a logical model alias to a primary target and ordered fallbacks.
@@ -151,6 +166,9 @@ func (c *Config) applyDefaults() {
 		if p.TimeoutSeconds == 0 {
 			p.TimeoutSeconds = DefaultTimeoutSeconds
 		}
+		if p.ConnectTimeoutSeconds == 0 {
+			p.ConnectTimeoutSeconds = DefaultConnectTimeoutSeconds
+		}
 		p.BaseURL = strings.TrimRight(p.BaseURL, "/")
 		c.Providers[name] = p
 	}
@@ -189,6 +207,9 @@ func (c *Config) Validate(getenv func(string) string) error {
 		}
 		if p.TimeoutSeconds < 0 {
 			add("provider %q: timeout_seconds must not be negative", name)
+		}
+		if p.ConnectTimeoutSeconds < 0 {
+			add("provider %q: connect_timeout_seconds must not be negative", name)
 		}
 		if p.APIKeyEnv != "" && getenv(p.APIKeyEnv) == "" {
 			add("provider %q: environment variable %s is not set", name, p.APIKeyEnv)

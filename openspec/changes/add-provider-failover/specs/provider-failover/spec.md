@@ -14,13 +14,19 @@ entry in `fallbacks` in configured order, rewriting `model` and credentials for 
 - **THEN** fallback 2 (`local_ollama`) is called and its response is returned to the client
 
 ### Requirement: Failover Trigger Conditions
-The gateway SHALL fail over only on upstream status `429`, `500`, `502`, or `503`, on connection
-failure or connect timeout, or when no response headers arrive within the provider's timeout.
-Other upstream responses SHALL be returned to the client without failover.
+The gateway SHALL fail over only on upstream status `429`, `500`, `502`, or `503`, when the
+provider rejects the gateway's credentials (`401`/`403`), on connection failure or connect timeout
+(provider `connect_timeout_seconds`, default 5), or when no response headers arrive within the
+provider's `timeout_seconds`. Other upstream responses SHALL be returned to the client without
+failover.
 
 #### Scenario: Client error not retried
 - **WHEN** the primary returns `400` (e.g. invalid `response_format`)
 - **THEN** the `400` response is returned to the client and no fallback is called
+
+#### Scenario: Provider unreachable
+- **WHEN** the primary refuses the connection
+- **THEN** the next fallback serves the request
 
 ### Requirement: No Failover After Response Commit
 Once the gateway has written response headers or body bytes to the client, it MUST NOT fail over
@@ -37,11 +43,16 @@ to another target for that request.
 ### Requirement: All Targets Exhausted
 When every target in the chain fails with a failover-eligible condition, the gateway SHALL respond
 with an OpenAI-style error of code `all_providers_failed`, using status `429` if every attempt was
-rate-limited, `504` if every attempt timed out, and `502` otherwise.
+rate-limited, `504` if every attempt timed out, and `502` otherwise. A route with no fallbacks
+SHALL keep returning its single target's own response or error unchanged.
 
 #### Scenario: All providers down
 - **WHEN** all three targets return `503`
 - **THEN** the client receives `502` with error code `all_providers_failed`
+
+#### Scenario: Single-target route
+- **WHEN** a route has no fallbacks and its primary returns `503`
+- **THEN** the client receives that `503` response as sent by the provider
 
 ### Requirement: Client Cancellation Stops Failover
 If the client disconnects or cancels the request, the gateway SHALL stop the in-flight attempt

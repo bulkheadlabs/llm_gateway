@@ -21,6 +21,7 @@ providers:
     base_url: "http://localhost:11434/v1"
     api_key_env: ""            # empty = no Authorization header
     timeout_seconds: 60        # max wait for the first byte and between chunks, not for the whole reply
+    connect_timeout_seconds: 2 # fail over quickly when ollama is not running (default 5)
     stream_usage: true         # false for providers that reject stream_options (usage is then estimated)
 
 model_routes:

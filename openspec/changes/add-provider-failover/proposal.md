@@ -14,6 +14,6 @@ declare ordered fallbacks; the gateway must use them automatically. Milestone 2 
 - Gateway returns `502`/`503`/`504` with an OpenAI error envelope when all targets fail.
 
 ## Impact
-- Affected specs: `provider-failover` (new)
-- Affected code: `internal/router`
+- Affected specs: `provider-failover` (new), `gateway-config` (`connect_timeout_seconds`)
+- Affected code: `internal/router`, `internal/gateway`, `internal/config`
 - Depends on: `add-gateway-foundation`
