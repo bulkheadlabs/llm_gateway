@@ -5,12 +5,23 @@ Pre-flight detection and masking of emails, phone numbers, payment cards, SSNs a
 ## Requirements
 ### Requirement: Pre-Flight PII Redaction
 When a virtual key has `pii_redaction: true`, the gateway SHALL replace detected sensitive values
-in `messages[].content` (plain strings and `text` content parts) with typed, numbered placeholders
-before the request is cached or sent upstream.
+with typed, numbered placeholders before the request is cached or sent upstream, in every request
+field that carries free text: `messages[].content` (plain strings and `text` content parts), the
+string values inside `messages[].tool_calls[].function.arguments` and
+`messages[].function_call.arguments`, and the top-level `user` field. Tool-call arguments that are
+JSON SHALL remain valid JSON after redaction.
 
 #### Scenario: Email and phone redacted
 - **WHEN** a message contains `Contact jane@acme.io or +1 415-555-0132`
 - **THEN** the upstream receives `Contact [EMAIL_1] or [PHONE_1]`
+
+#### Scenario: Tool-call arguments redacted
+- **WHEN** an assistant message has a tool call with arguments `{"to":"bob@x.com"}`
+- **THEN** the upstream receives arguments `{"to":"[EMAIL_1]"}`
+
+#### Scenario: End-user identifier redacted
+- **WHEN** the request has `"user": "jane@acme.io"`
+- **THEN** the upstream receives `"user": "[EMAIL_1]"`
 
 #### Scenario: Redaction disabled for key
 - **WHEN** a virtual key has `pii_redaction: false`
@@ -23,11 +34,15 @@ before the request is cached or sent upstream.
 ### Requirement: Supported Sensitive Data Categories
 The gateway SHALL detect email addresses (`EMAIL`), phone numbers (`PHONE`), Luhn-valid payment
 card numbers (`CARD`), US Social Security numbers (`SSN`), and API keys / bearer tokens / high-entropy
-secrets (`SECRET`).
+secrets (`SECRET`). Values SHALL be detected even when other numbers sit next to them.
 
 #### Scenario: Luhn-valid card redacted
 - **WHEN** a message contains `4111 1111 1111 1111`
 - **THEN** it is replaced with `[CARD_1]`
+
+#### Scenario: Card next to other numbers
+- **WHEN** a message contains `card 4111 1111 1111 1111 123` or `order 12 4111111111111111`
+- **THEN** the card number is replaced with `[CARD_1]` and the other numbers are kept
 
 #### Scenario: Non-Luhn digit run not treated as card
 - **WHEN** a message contains the 16-digit order number `1234 5678 9012 3456` that fails Luhn
@@ -47,11 +62,17 @@ secrets (`SECRET`).
 
 ### Requirement: Deterministic Placeholder Numbering
 Within a request, placeholders SHALL be numbered per category in order of first appearance across
-all messages, and identical original values SHALL map to the same placeholder.
+all redacted fields, and identical original values SHALL map to the same placeholder. Numbers the
+client already wrote as literal placeholders SHALL be skipped, so a generated placeholder never
+matches text from the client.
 
 #### Scenario: Repeated value reuses placeholder
 - **WHEN** `a@x.com` appears in message 1 and again in message 3, and `b@y.com` appears in message 2
 - **THEN** both occurrences of `a@x.com` become `[EMAIL_1]` and `b@y.com` becomes `[EMAIL_2]`
+
+#### Scenario: Client-written placeholder skipped
+- **WHEN** a message contains the literal text `[EMAIL_1]` and the address `jane@acme.io`
+- **THEN** the address becomes `[EMAIL_2]` and the literal `[EMAIL_1]` is neither changed nor restored
 
 #### Scenario: Overlapping detections
 - **WHEN** a span matches both the card and phone detectors
@@ -60,7 +81,8 @@ all messages, and identical original values SHALL map to the same placeholder.
 ### Requirement: Reversible De-Anonymization
 When a virtual key has `pii_restore: true`, the gateway SHALL replace placeholders in the
 assistant response with the original values from the same request before returning it to the
-client, for both JSON and streamed responses, including placeholders split across stream chunks.
+client, in message content and tool-call arguments, for both JSON and streamed responses,
+including placeholders split across stream chunks.
 
 #### Scenario: Non-streaming restore
 - **WHEN** the upstream answers `I emailed [EMAIL_1].` and `[EMAIL_1]` mapped to `jane@acme.io`
@@ -69,6 +91,10 @@ client, for both JSON and streamed responses, including placeholders split acros
 #### Scenario: Placeholder split across SSE chunks
 - **WHEN** the upstream streams deltas `"Sent to [EMA"` then `"IL_1] now"`
 - **THEN** the client's concatenated deltas read `Sent to jane@acme.io now`
+
+#### Scenario: Tool-call arguments restored
+- **WHEN** the upstream returns a tool call with arguments `{"to":"[EMAIL_1]"}`, streamed or not
+- **THEN** the client receives arguments `{"to":"jane@acme.io"}`
 
 #### Scenario: Restore disabled
 - **WHEN** `pii_restore` is false or unset
