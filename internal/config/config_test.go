@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const validYAML = `
@@ -68,6 +69,12 @@ func TestParseValid(t *testing.T) {
 	}
 	if got := cfg.Providers["groq"].TimeoutSeconds; got != DefaultTimeoutSeconds {
 		t.Errorf("groq timeout default = %d", got)
+	}
+	if got := cfg.Providers["groq"].ConnectTimeout(); got != DefaultConnectTimeoutSeconds*time.Second {
+		t.Errorf("groq connect timeout default = %v", got)
+	}
+	if got := (Target{InputCostPer1M: 0.15, OutputCostPer1M: 0.60}).CostUSD(1_000_000, 500_000); got != 0.45 {
+		t.Errorf("cost = %v, want 0.45", got)
 	}
 	r := cfg.ModelRoutes["fast-classifier"]
 	if ts := r.Targets(); len(ts) != 3 || ts[0].Provider != "groq" || ts[2].Model != "qwen2.5:7b" {

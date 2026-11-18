@@ -12,6 +12,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -25,25 +27,30 @@ const maxUpstreamBody = 32 << 20
 // Response headers copied from the upstream to the client.
 var forwardedHeaders = []string{"Content-Type", "X-Request-Id", "Openai-Processing-Ms"}
 
-// Router owns the route table, provider settings and a shared HTTP client.
+// Router owns the route table, provider settings and one HTTP client per
+// provider (each with that provider's connect timeout).
 type Router struct {
 	routes    map[string]config.Route
 	providers map[string]config.Provider
-	client    *http.Client
+	clients   map[string]*http.Client
 }
 
 // New builds a Router from a validated config.
 func New(cfg *config.Config) *Router {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	transport.MaxIdleConns = 256
-	transport.MaxIdleConnsPerHost = 64
-	transport.IdleConnTimeout = 90 * time.Second
-	return &Router{
+	r := &Router{
 		routes:    cfg.ModelRoutes,
 		providers: cfg.Providers,
-		client:    &http.Client{Transport: transport},
+		clients:   make(map[string]*http.Client, len(cfg.Providers)),
 	}
+	for name, p := range cfg.Providers {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = (&net.Dialer{Timeout: p.ConnectTimeout(), KeepAlive: 30 * time.Second}).DialContext
+		transport.MaxIdleConns = 256
+		transport.MaxIdleConnsPerHost = 64
+		transport.IdleConnTimeout = 90 * time.Second
+		r.clients[name] = &http.Client{Transport: transport}
+	}
+	return r
 }
 
 // Route returns the route for a model alias.
@@ -52,8 +59,30 @@ func (r *Router) Route(alias string) (config.Route, bool) {
 	return route, ok
 }
 
-// Result describes the outcome of forwarding one request to one target.
+// Attempt outcomes. Every outcome except OutcomeServed, OutcomeFailed and
+// OutcomeCanceled lets the request fail over to the next target.
+const (
+	OutcomeServed      = "served"       // response (any status) passed to the client
+	OutcomeRateLimited = "rate_limited" // upstream 429
+	OutcomeUpstream    = "upstream_error"
+	OutcomeAuthFailed  = "auth_failed" // upstream 401/403: the gateway's credentials
+	OutcomeTimeout     = "timeout"     // connect or first-byte timeout
+	OutcomeUnavailable = "unavailable" // connection failure
+	OutcomeCanceled    = "canceled"    // the client went away
+	OutcomeFailed      = "failed"      // gateway-side error (config, encoding)
+)
+
+// Attempt records one try against one target.
+type Attempt struct {
+	Target  config.Target
+	Status  int // upstream HTTP status, 0 when no response arrived
+	Outcome string
+	Latency time.Duration
+}
+
+// Result describes the outcome of forwarding one request.
 type Result struct {
+	// Target is the target whose response the client received.
 	Target    config.Target
 	Status    int
 	Usage     openai.Usage
@@ -61,6 +90,13 @@ type Result struct {
 	// Committed is true once response headers were written to the client;
 	// after that no error envelope (or failover) is possible.
 	Committed bool
+	// Attempts lists every target tried, in order.
+	Attempts []Attempt
+}
+
+// CostUSD prices the request with the serving target's per-1M token prices.
+func (res Result) CostUSD() float64 {
+	return res.Target.CostUSD(res.Usage.PromptTokens, res.Usage.CompletionTokens)
 }
 
 // StreamHook rewrites streamed chunks on their way to the client.
@@ -84,18 +120,105 @@ type Options struct {
 	// gateway consumes it (it always asks the upstream for usage).
 	ClientWantsUsage bool
 	Hooks            Hooks
+	// OnFailover, if set, is called before moving from one target to the next.
+	OnFailover func(failed Attempt, next config.Target)
 }
 
-// Forward sends req to target and writes the upstream response to w.
+// Forward sends req to targets in order and writes the first usable upstream
+// response to w. It moves to the next target on 429, 500, 502, 503, a
+// provider 401/403, a connection failure, or a connect/first-byte timeout,
+// but never once anything was written to the client, and never after the
+// client went away.
+//
+// A route with a single target keeps that target's own response or error
+// (for example its 503 body). When a longer chain is exhausted, Forward
+// returns an all_providers_failed error.
 //
 // If the returned error is an *openai.APIError and Result.Committed is false,
 // the caller should write it to the client. Errors after commit (for example a
 // stream interrupted mid-way) are informational only.
-func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, target config.Target, opts Options) (Result, error) {
+func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, targets []config.Target, opts Options) (Result, error) {
+	var attempts []Attempt
+	single := len(targets) == 1
+	for i, target := range targets {
+		if ctx.Err() != nil {
+			return Result{Attempts: attempts}, ctx.Err() // client went away: start nothing new
+		}
+		start := time.Now()
+		res, outcome, err := r.attempt(ctx, w, req, target, opts, single, len(attempts)+1)
+		a := Attempt{Target: target, Status: res.Status, Outcome: outcome, Latency: time.Since(start)}
+		attempts = append(attempts, a)
+		res.Attempts = attempts
+		if single || !retryable(outcome) {
+			return res, err
+		}
+		if i+1 < len(targets) {
+			if opts.OnFailover != nil {
+				opts.OnFailover(a, targets[i+1])
+			}
+			continue
+		}
+		w.Header().Set("X-Gateway-Attempts", strconv.Itoa(len(attempts)))
+		return Result{Attempts: attempts}, allFailedError(attempts)
+	}
+	return Result{}, openai.NewError(http.StatusInternalServerError, openai.TypeServer, "no_targets", "route has no targets")
+}
+
+func retryable(outcome string) bool {
+	switch outcome {
+	case OutcomeRateLimited, OutcomeUpstream, OutcomeAuthFailed, OutcomeTimeout, OutcomeUnavailable:
+		return true
+	}
+	return false
+}
+
+// allFailedError reports an exhausted chain: 429 if every attempt was
+// rate-limited, 504 if every attempt timed out, else 502.
+func allFailedError(attempts []Attempt) *openai.APIError {
+	status := http.StatusBadGateway
+	switch {
+	case allOutcome(attempts, OutcomeRateLimited):
+		status = http.StatusTooManyRequests
+	case allOutcome(attempts, OutcomeTimeout):
+		status = http.StatusGatewayTimeout
+	}
+	parts := make([]string, len(attempts))
+	for i, a := range attempts {
+		parts[i] = a.Target.Provider + " " + a.Outcome
+		if a.Status != 0 {
+			parts[i] += fmt.Sprintf(" (%d)", a.Status)
+		}
+	}
+	return openai.NewError(status, openai.TypeUpstream, "all_providers_failed",
+		fmt.Sprintf("all %d providers failed: %s", len(attempts), strings.Join(parts, ", ")))
+}
+
+func allOutcome(attempts []Attempt, outcome string) bool {
+	for _, a := range attempts {
+		if a.Outcome != outcome {
+			return false
+		}
+	}
+	return true
+}
+
+// failoverStatuses are upstream statuses that let a request move on.
+var failoverStatuses = map[int]string{
+	http.StatusTooManyRequests:     OutcomeRateLimited,
+	http.StatusInternalServerError: OutcomeUpstream,
+	http.StatusBadGateway:          OutcomeUpstream,
+	http.StatusServiceUnavailable:  OutcomeUpstream,
+}
+
+// attempt sends req to one target. With passThrough (a single-target route)
+// failover-eligible upstream responses are relayed as they are; otherwise
+// they are drained and reported by outcome without touching w. attemptNo is
+// reported in X-Gateway-Attempts when this attempt writes the response.
+func (r *Router) attempt(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, target config.Target, opts Options, passThrough bool, attemptNo int) (Result, string, error) {
 	res := Result{Target: target}
 	p, ok := r.providers[target.Provider]
 	if !ok {
-		return res, openai.NewError(http.StatusInternalServerError, openai.TypeServer, "unknown_provider",
+		return res, OutcomeFailed, openai.NewError(http.StatusInternalServerError, openai.TypeServer, "unknown_provider",
 			fmt.Sprintf("route references unknown provider %q", target.Provider))
 	}
 
@@ -111,7 +234,7 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 	}
 	body, err := json.Marshal(up)
 	if err != nil {
-		return res, fmt.Errorf("encode upstream request: %w", err)
+		return res, OutcomeFailed, fmt.Errorf("encode upstream request: %w", err)
 	}
 
 	parent := ctx
@@ -120,7 +243,7 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return res, fmt.Errorf("build upstream request: %w", err)
+		return res, OutcomeFailed, fmt.Errorf("build upstream request: %w", err)
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	if up.Stream {
@@ -132,9 +255,9 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 		hreq.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
 
-	resp, err := r.client.Do(hreq)
+	resp, err := r.clients[target.Provider].Do(hreq)
 	if err != nil {
-		return res, transportError(parent, wd, target, err)
+		return res, transportOutcome(parent, wd, err), transportError(parent, wd, target, err)
 	}
 	defer resp.Body.Close()
 	res.Status = resp.StatusCode
@@ -144,9 +267,13 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		// The provider rejected the gateway's own credentials. Relaying the
 		// 401/403 would tell the client its virtual key is wrong.
-		_, _ = io.Copy(io.Discard, io.LimitReader(x.body, 64<<10))
-		return res, openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_auth_failed",
+		drain(x.body)
+		return res, OutcomeAuthFailed, openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_auth_failed",
 			fmt.Sprintf("provider %q rejected the gateway's credentials (status %d)", target.Provider, resp.StatusCode))
+	}
+	if outcome, ok := failoverStatuses[resp.StatusCode]; ok && !passThrough {
+		drain(x.body)
+		return res, outcome, nil
 	}
 
 	h := w.Header()
@@ -157,11 +284,48 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 	}
 	h.Set("X-Gateway-Provider", target.Provider)
 	h.Set("X-Gateway-Model", target.Model)
+	h.Set("X-Gateway-Attempts", strconv.Itoa(attemptNo))
 
 	if !up.Stream || resp.StatusCode != http.StatusOK {
-		return r.forwardBuffered(x, w, req, resp.StatusCode, res, opts.Hooks.Body)
+		res, err = r.forwardBuffered(x, w, req, resp.StatusCode, res, opts.Hooks.Body)
+	} else {
+		res, err = r.forwardStream(x, w, req, res, opts)
 	}
-	return r.forwardStream(x, w, req, res, opts)
+	if !res.Committed {
+		// Nothing reached the client (the body failed to arrive or was too
+		// large), so this target may still be skipped.
+		return res, failedBodyOutcome(parent, wd, err), err
+	}
+	return res, OutcomeServed, err
+}
+
+// drain discards a little of a failed response so the connection can be reused.
+func drain(body io.Reader) { _, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10)) }
+
+// transportOutcome classifies a round trip that produced no response.
+func transportOutcome(parent context.Context, wd *watchdog, err error) string {
+	var ne net.Error
+	switch {
+	case parent.Err() != nil:
+		return OutcomeCanceled
+	case wd.timedOut(), errors.As(err, &ne) && ne.Timeout():
+		return OutcomeTimeout
+	}
+	return OutcomeUnavailable
+}
+
+// failedBodyOutcome classifies a response whose body could not be delivered.
+func failedBodyOutcome(parent context.Context, wd *watchdog, err error) string {
+	var apiErr *openai.APIError
+	switch {
+	case parent.Err() != nil:
+		return OutcomeCanceled
+	case wd.timedOut():
+		return OutcomeTimeout
+	case errors.As(err, &apiErr):
+		return OutcomeUpstream
+	}
+	return OutcomeUnavailable
 }
 
 // exchange is the state of one upstream round trip shared by the forwarders.
@@ -376,12 +540,12 @@ func ceilDiv(n, d int) int { return (n + d - 1) / d }
 // transportError maps a failed upstream round trip to a client-facing error.
 // parent is the client's context.
 func transportError(parent context.Context, wd *watchdog, target config.Target, err error) error {
-	if wd.timedOut() {
+	switch transportOutcome(parent, wd, err) {
+	case OutcomeCanceled:
+		return err // client went away; nothing to report to it
+	case OutcomeTimeout:
 		return openai.NewError(http.StatusGatewayTimeout, openai.TypeUpstream, "upstream_timeout",
 			fmt.Sprintf("provider %q timed out", target.Provider))
-	}
-	if parent.Err() != nil {
-		return err // client went away; nothing to report to it
 	}
 	return openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_unavailable",
 		fmt.Sprintf("provider %q is unreachable", target.Provider))

@@ -209,11 +209,24 @@ func (s *Server) run(c *Call) error {
 	return step(0)(c)
 }
 
-// forward is the terminal stage: send to the route's primary target.
+// forward is the terminal stage: send to the route's targets in order,
+// failing over between them.
 func (s *Server) forward(c *Call) error {
-	res, err := s.router.Forward(c.Ctx, c.W, c.Req, *c.Route.Primary, router.Options{
+	res, err := s.router.Forward(c.Ctx, c.W, c.Req, c.Route.Targets(), router.Options{
 		ClientWantsUsage: c.ClientWantsUsage,
 		Hooks:            c.Hooks,
+		OnFailover: func(failed router.Attempt, next config.Target) {
+			s.log.Warn("provider failover",
+				"request_id", c.ID,
+				"alias", c.Alias,
+				"from_provider", failed.Target.Provider,
+				"from_model", failed.Target.Model,
+				"reason", failed.Outcome,
+				"upstream_status", failed.Status,
+				"to_provider", next.Provider,
+				"to_model", next.Model,
+			)
+		},
 	})
 	c.Result = res
 	if res.Committed {
@@ -250,7 +263,11 @@ func (s *Server) finish(c *Call) {
 			"prompt_tokens", c.Result.Usage.PromptTokens,
 			"completion_tokens", c.Result.Usage.CompletionTokens,
 			"usage_estimated", c.Result.Estimated,
+			"cost_usd", c.Result.CostUSD(),
 		)
+	}
+	if n := len(c.Result.Attempts); n > 0 {
+		attrs = append(attrs, "attempts", n)
 	}
 	if n := c.RedactionTotal; n > 0 {
 		attrs = append(attrs, "redactions", n)
