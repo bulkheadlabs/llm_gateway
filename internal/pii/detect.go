@@ -32,7 +32,41 @@ type Span struct {
 
 type detector struct {
 	kind Kind
-	find func(string) []Span
+	find func(*text) []Span
+}
+
+// text is the detectors' input: the string plus its numeric segments, found
+// once and shared by the digit-oriented detectors.
+type text struct {
+	s      string
+	segs   []segment
+	digits int // digits in s
+}
+
+// segment is a run of digits and phone/card punctuation in text.s.
+type segment struct{ start, end, digits int }
+
+func newText(s string) *text {
+	t := &text{s: s}
+	for i := 0; i < len(s); {
+		if !isDigit(s[i]) && s[i] != '+' && s[i] != '(' {
+			i++
+			continue
+		}
+		j, digits := i, 0
+		for j < len(s) && isNumericByte(s[j]) {
+			if isDigit(s[j]) {
+				digits++
+			}
+			j++
+		}
+		if digits > 0 {
+			t.segs = append(t.segs, segment{i, j, digits})
+			t.digits += digits
+		}
+		i = j
+	}
+	return t
 }
 
 // Detectors run in priority order: a span claimed by an earlier detector is
@@ -48,8 +82,9 @@ var detectors = []detector{
 // Detect returns the non-overlapping sensitive spans in s, sorted by position.
 func Detect(s string) []Span {
 	var out []Span
+	t := newText(s)
 	for _, d := range detectors {
-		for _, sp := range d.find(s) {
+		for _, sp := range d.find(t) {
 			if !overlapsAny(out, sp) {
 				out = append(out, sp)
 			}
@@ -106,7 +141,8 @@ func isDomainByte(b byte) bool { return isAlnum(b) || b == '.' || b == '-' }
 
 // findEmails anchors on each '@' and validates the surrounding candidate with
 // emailRe. Scanning the whole text with a class-led regex is far slower.
-func findEmails(s string) []Span {
+func findEmails(t *text) []Span {
+	s := t.s
 	var out []Span
 	for i := 0; i < len(s); {
 		at := strings.IndexByte(s[i:], '@')
@@ -142,30 +178,18 @@ func isNumericByte(b byte) bool {
 	return isDigit(b) || b == ' ' || b == '-' || b == '.' || b == '(' || b == ')' || b == '+'
 }
 
-// findNumeric runs a digit-oriented regex only over numeric segments of s
-// (runs of digits and phone/card punctuation holding at least minDigits
-// digits) and returns absolute [start, end) indices. Running such regexes over
-// the whole text costs a regex attempt at every byte.
-func findNumeric(re *regexp.Regexp, s string, minDigits int) [][2]int {
+// findNumeric runs a digit-oriented regex only over the numeric segments of t
+// holding at least minDigits digits and returns absolute [start, end) indices.
+// Running such regexes over the whole text costs a regex attempt at every byte.
+func findNumeric(re *regexp.Regexp, t *text, minDigits int) [][2]int {
 	var out [][2]int
-	for i := 0; i < len(s); {
-		if !isDigit(s[i]) && s[i] != '+' && s[i] != '(' {
-			i++
+	for _, seg := range t.segs {
+		if seg.digits < minDigits {
 			continue
 		}
-		j, digits := i, 0
-		for j < len(s) && isNumericByte(s[j]) {
-			if isDigit(s[j]) {
-				digits++
-			}
-			j++
+		for _, m := range re.FindAllStringIndex(t.s[seg.start:seg.end], -1) {
+			out = append(out, [2]int{seg.start + m[0], seg.start + m[1]})
 		}
-		if digits >= minDigits {
-			for _, m := range re.FindAllStringIndex(s[i:j], -1) {
-				out = append(out, [2]int{i + m[0], i + m[1]})
-			}
-		}
-		i = j
 	}
 	return out
 }
@@ -203,19 +227,73 @@ func containsFold(s, sub string) bool {
 
 // --- payment cards ---------------------------------------------------------
 
-var cardRe = regexp.MustCompile(`\d(?:[ \-]?\d){12,18}`)
+// digitGroup is a maximal run of digits inside a numeric segment. joined is
+// true when exactly one space or dash separates it from the previous group.
+type digitGroup struct {
+	start, end int
+	joined     bool
+}
 
-func findCards(s string) []Span {
-	if digitCount(s) < 13 {
+func digitGroups(s string, seg segment) []digitGroup {
+	var gs []digitGroup
+	for i := seg.start; i < seg.end; {
+		if !isDigit(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < seg.end && isDigit(s[j]) {
+			j++
+		}
+		joined := len(gs) > 0 && i-gs[len(gs)-1].end == 1 && (s[i-1] == ' ' || s[i-1] == '-')
+		gs = append(gs, digitGroup{i, j, joined})
+		i = j
+	}
+	return gs
+}
+
+// minCardGroup is the shortest digit group in a multi-group card number
+// ("4111 1111 ...", Amex "3782 822463 10005"). Lists of short numbers
+// ("10 20 30 ...") would otherwise pass Luhn one time in ten.
+const minCardGroup = 3
+
+// findCards finds 13-19 digit Luhn-valid numbers made of whole digit groups,
+// taking the longest valid run from each starting group. Trying every group
+// boundary finds a card that sits next to other numbers ("4111 1111 1111 1111
+// 123", "order 12 4111111111111111"), which a single greedy match would swallow.
+func findCards(t *text) []Span {
+	if t.digits < 13 {
 		return nil
 	}
 	var out []Span
-	for _, m := range findNumeric(cardRe, s, 13) {
-		if !bounded(s, m[0], m[1], isAlnum) {
+	for _, seg := range t.segs {
+		if seg.digits < 13 {
 			continue
 		}
-		if luhn(digitsOf(s[m[0]:m[1]])) {
-			out = append(out, Span{m[0], m[1], Card})
+		groups := digitGroups(t.s, seg)
+		for i := 0; i < len(groups); {
+			first := groups[i]
+			last := -1
+			var digits []byte
+			for j := i; j < len(groups); j++ {
+				g := groups[j]
+				if j > i && (!g.joined || g.end-g.start < minCardGroup || first.end-first.start < minCardGroup) {
+					break
+				}
+				digits = append(digits, t.s[g.start:g.end]...)
+				if len(digits) > 19 {
+					break
+				}
+				if luhn(string(digits)) && bounded(t.s, first.start, g.end, isAlnum) {
+					last = j
+				}
+			}
+			if last < 0 {
+				i++
+				continue
+			}
+			out = append(out, Span{first.start, groups[last].end, Card})
+			i = last + 1
 		}
 	}
 	return out
@@ -245,12 +323,13 @@ func luhn(digits string) bool {
 
 var ssnRe = regexp.MustCompile(`\d{3}-\d{2}-\d{4}|\d{3} \d{2} \d{4}`)
 
-func findSSNs(s string) []Span {
-	if digitCount(s) < 9 {
+func findSSNs(t *text) []Span {
+	if t.digits < 9 {
 		return nil
 	}
+	s := t.s
 	var out []Span
-	for _, m := range findNumeric(ssnRe, s, 9) {
+	for _, m := range findNumeric(ssnRe, t, 9) {
 		if !bounded(s, m[0], m[1], isAlnum) {
 			continue
 		}
@@ -277,26 +356,52 @@ var phoneRes = []*regexp.Regexp{
 	regexp.MustCompile(`0\d{2,4}[\s\-]\d{3,4}[\s\-]?\d{3,4}`),
 }
 
-func findPhones(s string) []Span {
-	if digitCount(s) < 10 {
+// phoneFull holds phoneRes anchored to a whole string, to re-check a match
+// after trimming it.
+var phoneFull = func() []*regexp.Regexp {
+	out := make([]*regexp.Regexp, len(phoneRes))
+	for i, re := range phoneRes {
+		out[i] = regexp.MustCompile(`^(?:` + re.String() + `)$`)
+	}
+	return out
+}()
+
+func findPhones(t *text) []Span {
+	if t.digits < 10 {
 		return nil
 	}
 	var out []Span
-	for _, re := range phoneRes {
-		for _, m := range findNumeric(re, s, 10) {
-			if !bounded(s, m[0], m[1], isAlnum) {
+	for i, re := range phoneRes {
+		for _, m := range findNumeric(re, t, 10) {
+			end, ok := fitPhone(t.s, m[0], m[1], phoneFull[i])
+			if !ok {
 				continue
 			}
-			if n := len(digitsOf(s[m[0]:m[1]])); n < 10 || n > 15 {
-				continue
-			}
-			sp := Span{m[0], m[1], Phone}
+			sp := Span{m[0], end, Phone}
 			if !overlapsAny(out, sp) {
 				out = append(out, sp)
 			}
 		}
 	}
 	return out
+}
+
+// fitPhone validates a phone match and returns its end. When the greedy
+// regex swallowed digits that follow the number ("+1 415 555 0132 2024"), it
+// drops trailing groups until what is left is a valid number on its own.
+func fitPhone(s string, start, end int, full *regexp.Regexp) (int, bool) {
+	for end > start {
+		if n := digitCount(s[start:end]); n >= 10 && n <= 15 &&
+			bounded(s, start, end, isAlnum) && full.MatchString(s[start:end]) {
+			return end, true
+		}
+		cut := strings.LastIndexAny(s[start:end], " .-")
+		if cut <= 0 {
+			break
+		}
+		end = start + cut
+	}
+	return 0, false
 }
 
 // --- secrets ---------------------------------------------------------------
@@ -322,7 +427,8 @@ var (
 	hexRe  = regexp.MustCompile(`^[0-9a-fA-F\-]+$`)
 )
 
-func findSecrets(s string) []Span {
+func findSecrets(t *text) []Span {
+	s := t.s
 	var out []Span
 	add := func(start, end int) {
 		sp := Span{start, end, Secret}

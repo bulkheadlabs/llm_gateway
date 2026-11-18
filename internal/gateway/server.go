@@ -39,6 +39,8 @@ type Call struct {
 
 	// Redactions counts PII replacements per kind (never the values).
 	Redactions map[pii.Kind]int
+	// RedactionTotal is the sum of Redactions.
+	RedactionTotal int
 	// Hooks transform the upstream response (e.g. PII restore).
 	Hooks router.Hooks
 
@@ -250,7 +252,7 @@ func (s *Server) finish(c *Call) {
 			"usage_estimated", c.Result.Estimated,
 		)
 	}
-	if n := c.RedactionTotal(); n > 0 {
+	if n := c.RedactionTotal; n > 0 {
 		attrs = append(attrs, "redactions", n)
 	}
 	if c.ErrorCode != "" {

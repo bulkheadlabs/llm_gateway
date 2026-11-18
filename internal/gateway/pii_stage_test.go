@@ -166,7 +166,7 @@ func TestPIIDisabledKeyForwardsUnchanged(t *testing.T) {
 	if !strings.Contains(string(rec.Body), "jane@acme.io") {
 		t.Errorf("key without pii_redaction was redacted: %s", rec.Body)
 	}
-	if c := e.call(t); c.RedactionTotal() != 0 {
+	if c := e.call(t); c.RedactionTotal != 0 {
 		t.Errorf("redactions recorded: %v", c.Redactions)
 	}
 }

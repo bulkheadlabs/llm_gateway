@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/velocebackend/llm_gateway/internal/config"
@@ -100,7 +101,7 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 
 	up := *req
 	up.Model = target.Model
-	if up.Stream {
+	if up.Stream && p.RequestsStreamUsage() {
 		so := openai.StreamOptions{}
 		if req.StreamOptions != nil {
 			so = *req.StreamOptions
@@ -113,8 +114,9 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 		return res, fmt.Errorf("encode upstream request: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, p.Timeout())
-	defer cancel()
+	parent := ctx
+	ctx, wd, stop := newWatchdog(parent, p.Timeout())
+	defer stop()
 
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -132,10 +134,20 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 
 	resp, err := r.client.Do(hreq)
 	if err != nil {
-		return res, transportError(ctx, target, err)
+		return res, transportError(parent, wd, target, err)
 	}
 	defer resp.Body.Close()
 	res.Status = resp.StatusCode
+	wd.kick()
+	x := exchange{parent: parent, wd: wd, body: watchedBody{resp.Body, wd}}
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// The provider rejected the gateway's own credentials. Relaying the
+		// 401/403 would tell the client its virtual key is wrong.
+		_, _ = io.Copy(io.Discard, io.LimitReader(x.body, 64<<10))
+		return res, openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_auth_failed",
+			fmt.Sprintf("provider %q rejected the gateway's credentials (status %d)", target.Provider, resp.StatusCode))
+	}
 
 	h := w.Header()
 	for _, k := range forwardedHeaders {
@@ -147,17 +159,28 @@ func (r *Router) Forward(ctx context.Context, w http.ResponseWriter, req *openai
 	h.Set("X-Gateway-Model", target.Model)
 
 	if !up.Stream || resp.StatusCode != http.StatusOK {
-		return r.forwardBuffered(ctx, w, req, resp, res, opts.Hooks.Body)
+		return r.forwardBuffered(x, w, req, resp.StatusCode, res, opts.Hooks.Body)
 	}
-	return r.forwardStream(w, req, resp, res, opts)
+	return r.forwardStream(x, w, req, res, opts)
 }
 
-func (r *Router) forwardBuffered(ctx context.Context, w http.ResponseWriter, req *openai.ChatRequest, resp *http.Response, res Result, transform func([]byte) []byte) (Result, error) {
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBody))
+// exchange is the state of one upstream round trip shared by the forwarders.
+type exchange struct {
+	parent context.Context // the client's context
+	wd     *watchdog
+	body   io.Reader // upstream body; every read re-arms the watchdog
+}
+
+func (r *Router) forwardBuffered(x exchange, w http.ResponseWriter, req *openai.ChatRequest, status int, res Result, transform func([]byte) []byte) (Result, error) {
+	data, err := io.ReadAll(io.LimitReader(x.body, maxUpstreamBody+1))
 	if err != nil {
-		return res, transportError(ctx, res.Target, err)
+		return res, transportError(x.parent, x.wd, res.Target, err)
 	}
-	if resp.StatusCode == http.StatusOK {
+	if len(data) > maxUpstreamBody {
+		return res, openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_response_too_large",
+			fmt.Sprintf("provider %q returned more than %d MiB", res.Target.Provider, maxUpstreamBody>>20))
+	}
+	if status == http.StatusOK {
 		var parsed openai.ChatResponse
 		if json.Unmarshal(data, &parsed) == nil && parsed.Usage != nil {
 			res.Usage = *parsed.Usage
@@ -173,13 +196,13 @@ func (r *Router) forwardBuffered(ctx context.Context, w http.ResponseWriter, req
 			data = transform(data)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
+	w.WriteHeader(status)
 	res.Committed = true
 	_, err = w.Write(data)
 	return res, err
 }
 
-func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, resp *http.Response, res Result, opts Options) (Result, error) {
+func (r *Router) forwardStream(x exchange, w http.ResponseWriter, req *openai.ChatRequest, res Result, opts Options) (Result, error) {
 	hook := opts.Hooks.Stream
 	flusher, _ := w.(http.Flusher)
 	h := w.Header()
@@ -268,10 +291,14 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 		}
 	}
 
-	br := bufio.NewReaderSize(resp.Body, 64<<10)
+	br := bufio.NewReaderSize(x.body, 64<<10)
 	var readErr error
 	for {
 		line, err := br.ReadBytes('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			readErr = err // drop the partial line: it may be cut mid-JSON
+			break
+		}
 		if len(line) > 0 {
 			if len(bytes.TrimRight(line, "\r\n")) == 0 {
 				emit()
@@ -282,10 +309,7 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 				event = append(event, line)
 			}
 		}
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				readErr = err
-			}
+		if err != nil { // io.EOF
 			break
 		}
 		if writeErr != nil {
@@ -294,6 +318,15 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 	}
 	emit()
 	finalize()
+	var streamErr *openai.APIError
+	if readErr != nil && x.parent.Err() == nil {
+		// The upstream failed or went quiet mid-stream. Tell the client in
+		// the OpenAI way (an error event) instead of ending as if complete.
+		streamErr = interruptedError(x.wd, res.Target)
+		write([]byte("data: "))
+		write(streamErr.Envelope())
+		write([]byte("\n\n"))
+	}
 	if writeErr == nil && flusher != nil {
 		flusher.Flush()
 	}
@@ -301,6 +334,9 @@ func (r *Router) forwardStream(w http.ResponseWriter, req *openai.ChatRequest, r
 	if !gotUsage {
 		res.Usage = estimate(req, completionBytes)
 		res.Estimated = true
+	}
+	if streamErr != nil {
+		return res, fmt.Errorf("%w (%v)", streamErr, readErr)
 	}
 	if readErr != nil {
 		return res, fmt.Errorf("upstream stream interrupted: %w", readErr)
@@ -338,14 +374,72 @@ func estimate(req *openai.ChatRequest, completionBytes int) openai.Usage {
 func ceilDiv(n, d int) int { return (n + d - 1) / d }
 
 // transportError maps a failed upstream round trip to a client-facing error.
-func transportError(ctx context.Context, target config.Target, err error) error {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+// parent is the client's context.
+func transportError(parent context.Context, wd *watchdog, target config.Target, err error) error {
+	if wd.timedOut() {
 		return openai.NewError(http.StatusGatewayTimeout, openai.TypeUpstream, "upstream_timeout",
 			fmt.Sprintf("provider %q timed out", target.Provider))
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if parent.Err() != nil {
 		return err // client went away; nothing to report to it
 	}
 	return openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_unavailable",
 		fmt.Sprintf("provider %q is unreachable", target.Provider))
+}
+
+// interruptedError describes a stream that failed after it started.
+func interruptedError(wd *watchdog, target config.Target) *openai.APIError {
+	if wd.timedOut() {
+		return openai.NewError(http.StatusGatewayTimeout, openai.TypeUpstream, "upstream_timeout",
+			fmt.Sprintf("provider %q stopped sending for longer than its timeout", target.Provider))
+	}
+	return openai.NewError(http.StatusBadGateway, openai.TypeUpstream, "upstream_stream_interrupted",
+		fmt.Sprintf("provider %q ended the stream unexpectedly", target.Provider))
+}
+
+// watchdog cancels an upstream exchange when the provider goes quiet for
+// longer than its timeout: first while waiting for response headers, then
+// between body reads. A response that keeps arriving is never cut off.
+type watchdog struct {
+	timer *time.Timer
+	d     time.Duration
+	fired atomic.Bool
+}
+
+// newWatchdog returns a context cancelled when the watchdog fires (or parent
+// ends) and a stop function that must be called when the exchange is over.
+func newWatchdog(parent context.Context, d time.Duration) (context.Context, *watchdog, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	wd := &watchdog{d: d}
+	wd.timer = time.AfterFunc(d, func() {
+		wd.fired.Store(true)
+		cancel()
+	})
+	return ctx, wd, func() {
+		wd.timer.Stop()
+		cancel()
+	}
+}
+
+// kick re-arms the watchdog after progress.
+func (wd *watchdog) kick() {
+	if !wd.fired.Load() {
+		wd.timer.Reset(wd.d)
+	}
+}
+
+func (wd *watchdog) timedOut() bool { return wd.fired.Load() }
+
+// watchedBody kicks the watchdog whenever upstream bytes arrive.
+type watchedBody struct {
+	r  io.Reader
+	wd *watchdog
+}
+
+func (b watchedBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 {
+		b.wd.kick()
+	}
+	return n, err
 }

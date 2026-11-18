@@ -29,17 +29,9 @@ func RedactPII(c *Call, next Next) error {
 		return next(c)
 	}
 	c.Redactions = m.Counts()
+	c.RedactionTotal = m.Total()
 	if c.Key.PIIRestore {
 		c.Hooks = router.Hooks{Body: m.RestoreBody, Stream: m.NewStreamRestorer()}
 	}
 	return next(c)
-}
-
-// RedactionTotal is the number of PII replacements made for this call.
-func (c *Call) RedactionTotal() int {
-	n := 0
-	for _, v := range c.Redactions {
-		n += v
-	}
-	return n
 }
