@@ -43,12 +43,17 @@ to another target for that request.
 ### Requirement: All Targets Exhausted
 When every target in the chain fails with a failover-eligible condition, the gateway SHALL respond
 with an OpenAI-style error of code `all_providers_failed`, using status `429` if every attempt was
-rate-limited, `504` if every attempt timed out, and `502` otherwise. A route with no fallbacks
-SHALL keep returning its single target's own response or error unchanged.
+rate-limited, `504` if every attempt timed out, and `502` otherwise. When every attempt was
+rate-limited, the response SHALL carry the shortest `Retry-After` any provider sent. A route with
+no fallbacks SHALL keep returning its single target's own response or error unchanged.
 
 #### Scenario: All providers down
 - **WHEN** all three targets return `503`
 - **THEN** the client receives `502` with error code `all_providers_failed`
+
+#### Scenario: All providers rate-limited
+- **WHEN** both targets return `429`, one with `Retry-After: 7` and one with `Retry-After: 20`
+- **THEN** the client receives `429` with error code `all_providers_failed` and `Retry-After: 7`
 
 #### Scenario: Single-target route
 - **WHEN** a route has no fallbacks and its primary returns `503`
@@ -64,8 +69,32 @@ and SHALL NOT start further fallback attempts.
 
 ### Requirement: Failover Attempt Recording
 The gateway SHALL record, for each request, the ordered list of attempts (provider, upstream
-model, outcome, latency) and price the request using the target that served it.
+model, outcome, latency, whether the request reached the provider) and price the request using
+the target that served it. An abandoned attempt that reached the provider and got no answer, or
+got a `200` whose body never arrived, SHALL be flagged as possibly billed by that provider.
 
 #### Scenario: Cost uses serving target
 - **WHEN** a request fails over from `groq` to `openai` and `openai` serves it
 - **THEN** its cost is computed with `openai`/`gpt-4o-mini` input and output per-1M prices and the failover is recorded
+
+#### Scenario: Timed-out attempt flagged
+- **WHEN** the primary receives the request but sends no headers within its timeout, and a fallback serves it
+- **THEN** the primary attempt is recorded as possibly billed, and the failover log line says so
+
+### Requirement: Failover Response Headers
+Every response SHALL carry `X-Gateway-Attempts` with the number of targets tried. A response
+relayed from a provider SHALL also carry `X-Gateway-Provider` and `X-Gateway-Model` for that
+provider, plus its `X-Request-Id`, `Retry-After` and `X-Ratelimit-*` headers when present. Headers
+from an attempt that failed before anything was sent to the client MUST NOT appear on the response.
+
+#### Scenario: Gateway error on a single-target route
+- **WHEN** a route's only target times out
+- **THEN** the client receives `504` with `X-Gateway-Attempts: 1` and no `X-Gateway-Provider`
+
+#### Scenario: Failed attempt leaves no headers
+- **WHEN** the primary sends `200` headers but its body breaks off, and the fallback then fails too
+- **THEN** the `all_providers_failed` response carries no `X-Gateway-Provider`, `X-Gateway-Model` or provider `X-Request-Id`
+
+#### Scenario: Provider rate-limit headers relayed
+- **WHEN** a single-target route's provider returns `429` with `Retry-After: 7`
+- **THEN** the client receives that `429` with `Retry-After: 7`

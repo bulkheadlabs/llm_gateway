@@ -21,3 +21,10 @@
 - [x] 3.5 Streaming: primary 429 before any bytes → fallback stream served
 - [x] 3.6 Streaming: upstream drops mid-stream → no failover, stream terminates, ledger marks error
 - [x] 3.7 Client cancels during failover → no further attempts
+
+## 4. Review follow-ups
+- [x] 4.1 Response headers applied only when an attempt commits; `X-Gateway-Attempts` on gateway errors too
+- [x] 4.2 Relay `Retry-After` and `X-Ratelimit-*`; shortest `Retry-After` on an all-rate-limited `429`
+- [x] 4.3 Record whether each attempt reached the provider and flag possibly billed abandoned attempts
+- [x] 4.4 TLS handshake bounded by `connect_timeout_seconds`; one failure classifier for both paths
+- [x] 4.5 Tests: no port reuse, no fixed sleeps; header leak, `Retry-After`, single-target error headers

@@ -225,6 +225,7 @@ func (s *Server) forward(c *Call) error {
 				"upstream_status", failed.Status,
 				"to_provider", next.Provider,
 				"to_model", next.Model,
+				"may_be_billed", failed.MayBeBilled(),
 			)
 		},
 	})
