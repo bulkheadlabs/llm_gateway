@@ -26,9 +26,10 @@ func (m *Mapping) RestoreString(s string) string {
 	})
 }
 
-// RestoreBody restores placeholders in choices[].message.content of a
-// non-streaming chat completion body. Other fields are preserved; bodies that
-// cannot be parsed are returned unchanged.
+// RestoreBody restores placeholders in a non-streaming chat completion body:
+// choices[].message.content and the arguments of the message's tool_calls
+// and function_call. Other fields are preserved; bodies that cannot be parsed
+// are returned unchanged.
 func (m *Mapping) RestoreBody(body []byte) []byte {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(body, &root) != nil {
@@ -44,17 +45,26 @@ func (m *Mapping) RestoreBody(body []byte) []byte {
 		if json.Unmarshal(ch["message"], &msg) != nil {
 			continue
 		}
+		msgChanged := false
 		var content string
-		if json.Unmarshal(msg["content"], &content) != nil {
-			continue
+		if json.Unmarshal(msg["content"], &content) == nil {
+			if restored := m.RestoreString(content); restored != content {
+				msg["content"], _ = marshalNoEscape(restored)
+				msgChanged = true
+			}
 		}
-		restored := m.RestoreString(content)
-		if restored == content {
-			continue
+		if raw, ok := m.restoreCalls(msg["tool_calls"]); ok {
+			msg["tool_calls"] = raw
+			msgChanged = true
 		}
-		msg["content"], _ = marshalNoEscape(restored)
-		ch["message"], _ = marshalNoEscape(msg)
-		changed = true
+		if raw, ok := m.restoreFunction(msg["function_call"]); ok {
+			msg["function_call"] = raw
+			msgChanged = true
+		}
+		if msgChanged {
+			ch["message"], _ = marshalNoEscape(msg)
+			changed = true
+		}
 	}
 	if !changed {
 		return body
@@ -67,25 +77,78 @@ func (m *Mapping) RestoreBody(body []byte) []byte {
 	return out
 }
 
+// restoreCalls restores placeholders in the arguments of a tool_calls array.
+func (m *Mapping) restoreCalls(raw json.RawMessage) (json.RawMessage, bool) {
+	var calls []map[string]json.RawMessage
+	if isJSONNull(raw) || json.Unmarshal(raw, &calls) != nil {
+		return raw, false
+	}
+	changed := false
+	for _, call := range calls {
+		if fn, ok := m.restoreFunction(call["function"]); ok {
+			call["function"] = fn
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	enc, err := marshalNoEscape(calls)
+	if err != nil {
+		return raw, false
+	}
+	return enc, true
+}
+
+// restoreFunction restores placeholders in the "arguments" string of a
+// function object. Detected values only contain characters that need no JSON
+// escaping (letters, digits, space and . _ % + - ( ) / ~ = @), so substituting
+// them inside JSON-encoded arguments keeps the arguments valid JSON.
+func (m *Mapping) restoreFunction(raw json.RawMessage) (json.RawMessage, bool) {
+	var fn map[string]json.RawMessage
+	if isJSONNull(raw) || json.Unmarshal(raw, &fn) != nil {
+		return raw, false
+	}
+	var args string
+	if json.Unmarshal(fn["arguments"], &args) != nil {
+		return raw, false
+	}
+	restored := m.RestoreString(args)
+	if restored == args {
+		return raw, false
+	}
+	fn["arguments"], _ = marshalNoEscape(restored)
+	enc, err := marshalNoEscape(fn)
+	if err != nil {
+		return raw, false
+	}
+	return enc, true
+}
+
+// slot identifies one streamed text field: a choice's content (tool < 0) or
+// the arguments of one of its tool calls.
+type slot struct{ choice, tool int }
+
 // StreamRestorer restores placeholders in streamed chunks
-// (choices[].delta.content). A placeholder may be split across chunks, so
-// text that could be the start of one is held back until it completes, the
-// choice finishes, or the stream ends.
+// (choices[].delta.content and choices[].delta.tool_calls[].function.arguments).
+// A placeholder may be split across chunks, so text that could be the start
+// of one is held back until it completes, the choice finishes, or the stream
+// ends.
 type StreamRestorer struct {
 	m     *Mapping
-	carry map[int]string // per choice index: held-back text
-	order []int          // choice indexes with pending carry, in first-seen order
+	carry map[slot]string // held-back text per slot
+	order []slot          // slots with pending carry, in first-seen order
 	// template fields from the last chunk, used to emit leftover text at the end
 	id, object, created, model json.RawMessage
 }
 
 // NewStreamRestorer returns a restorer bound to m.
 func (m *Mapping) NewStreamRestorer() *StreamRestorer {
-	return &StreamRestorer{m: m, carry: map[int]string{}}
+	return &StreamRestorer{m: m, carry: map[slot]string{}}
 }
 
 // Chunk rewrites one SSE data payload. Payloads it cannot parse, or that
-// carry no content, are returned unchanged.
+// carry no text, are returned unchanged.
 func (r *StreamRestorer) Chunk(payload []byte) []byte {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(payload, &root) != nil {
@@ -99,36 +162,9 @@ func (r *StreamRestorer) Chunk(payload []byte) []byte {
 	}
 	changed := false
 	for _, ch := range choices {
-		var idx int
-		_ = json.Unmarshal(ch["index"], &idx)
-
-		var delta map[string]json.RawMessage
-		if json.Unmarshal(ch["delta"], &delta) != nil {
-			delta = nil
+		if r.choice(ch) {
+			changed = true
 		}
-		var content string
-		hasContent := delta != nil && json.Unmarshal(delta["content"], &content) == nil
-		finished := len(ch["finish_reason"]) > 0 && string(ch["finish_reason"]) != "null"
-
-		if !hasContent && !finished {
-			continue
-		}
-		out := r.push(idx, content)
-		if finished {
-			out += r.flush(idx)
-		}
-		if hasContent && out == content {
-			continue
-		}
-		if !hasContent && out == "" {
-			continue
-		}
-		if delta == nil {
-			delta = map[string]json.RawMessage{}
-		}
-		delta["content"], _ = marshalNoEscape(out)
-		ch["delta"], _ = marshalNoEscape(delta)
-		changed = true
 	}
 	if !changed {
 		return payload
@@ -141,20 +177,98 @@ func (r *StreamRestorer) Chunk(payload []byte) []byte {
 	return out
 }
 
+// choice rewrites one streamed choice in place and reports whether it changed.
+func (r *StreamRestorer) choice(ch map[string]json.RawMessage) bool {
+	var idx int
+	_ = json.Unmarshal(ch["index"], &idx)
+	var delta map[string]json.RawMessage
+	if json.Unmarshal(ch["delta"], &delta) != nil || delta == nil {
+		delta = map[string]json.RawMessage{}
+	}
+	finished := len(ch["finish_reason"]) > 0 && string(ch["finish_reason"]) != "null"
+	changed := false
+
+	var content string
+	if json.Unmarshal(delta["content"], &content) == nil {
+		if out := r.push(slot{idx, -1}, content); out != content {
+			content = out
+			delta["content"], _ = marshalNoEscape(out)
+			changed = true
+		}
+	}
+
+	var calls []map[string]json.RawMessage
+	if !isJSONNull(delta["tool_calls"]) && json.Unmarshal(delta["tool_calls"], &calls) == nil {
+		callsChanged := false
+		for _, call := range calls {
+			var ti int
+			_ = json.Unmarshal(call["index"], &ti)
+			var fn map[string]json.RawMessage
+			var args string
+			if json.Unmarshal(call["function"], &fn) != nil || json.Unmarshal(fn["arguments"], &args) != nil {
+				continue
+			}
+			if out := r.push(slot{idx, ti}, args); out != args {
+				fn["arguments"], _ = marshalNoEscape(out)
+				call["function"], _ = marshalNoEscape(fn)
+				callsChanged = true
+			}
+		}
+		if callsChanged {
+			delta["tool_calls"], _ = marshalNoEscape(calls)
+			changed = true
+		}
+	}
+
+	if finished {
+		for _, s := range r.pending(idx) {
+			text := r.flush(s)
+			if text == "" {
+				continue
+			}
+			if s.tool < 0 {
+				content += text
+				delta["content"], _ = marshalNoEscape(content)
+			} else {
+				calls = append(calls, toolArgsDelta(s.tool, text))
+				delta["tool_calls"], _ = marshalNoEscape(calls)
+			}
+			changed = true
+		}
+	}
+	if changed {
+		ch["delta"], _ = marshalNoEscape(delta)
+	}
+	return changed
+}
+
+// toolArgsDelta is a tool_calls delta entry carrying only argument text.
+func toolArgsDelta(tool int, args string) map[string]json.RawMessage {
+	idx, _ := json.Marshal(tool)
+	a, _ := marshalNoEscape(args)
+	fn, _ := marshalNoEscape(map[string]json.RawMessage{"arguments": a})
+	return map[string]json.RawMessage{"index": idx, "function": fn}
+}
+
 // Final returns payloads for any text still held back when the stream ends
 // without a finishing chunk for that choice.
 func (r *StreamRestorer) Final() [][]byte {
 	var out [][]byte
-	for _, idx := range r.order {
-		text := r.flush(idx)
+	for _, s := range append([]slot(nil), r.order...) {
+		text := r.flush(s)
 		if text == "" {
 			continue
 		}
-		content, _ := marshalNoEscape(text)
+		delta := map[string]any{}
+		if s.tool < 0 {
+			delta["content"] = text
+		} else {
+			delta["tool_calls"] = []any{toolArgsDelta(s.tool, text)}
+		}
 		chunk := map[string]any{
 			"choices": []any{map[string]any{
-				"index":         idx,
-				"delta":         map[string]json.RawMessage{"content": content},
+				"index":         s.choice,
+				"delta":         delta,
 				"finish_reason": nil,
 			}},
 		}
@@ -167,35 +281,56 @@ func (r *StreamRestorer) Final() [][]byte {
 			out = append(out, b)
 		}
 	}
-	r.order = nil
 	return out
 }
 
-// push adds text for a choice and returns what can be emitted now.
-func (r *StreamRestorer) push(idx int, text string) string {
-	prev, had := r.carry[idx]
+// push adds text for a slot and returns what can be emitted now.
+func (r *StreamRestorer) push(s slot, text string) string {
+	prev, had := r.carry[s]
 	buf := prev + text
 	hold := heldSuffix(buf)
 	emit := buf[:len(buf)-len(hold)]
-	if hold != "" {
+	switch {
+	case hold != "":
 		if !had {
-			r.order = append(r.order, idx)
+			r.order = append(r.order, s)
 		}
-		r.carry[idx] = hold
-	} else {
-		delete(r.carry, idx)
+		r.carry[s] = hold
+	case had:
+		r.drop(s)
 	}
 	return r.m.RestoreString(emit)
 }
 
-// flush releases everything held back for a choice.
-func (r *StreamRestorer) flush(idx int) string {
-	text, ok := r.carry[idx]
+// pending returns the slots of a choice that hold text, in first-seen order.
+func (r *StreamRestorer) pending(choice int) []slot {
+	var out []slot
+	for _, s := range r.order {
+		if s.choice == choice {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// flush releases everything held back for a slot.
+func (r *StreamRestorer) flush(s slot) string {
+	text, ok := r.carry[s]
 	if !ok {
 		return ""
 	}
-	delete(r.carry, idx)
+	r.drop(s)
 	return r.m.RestoreString(text)
+}
+
+func (r *StreamRestorer) drop(s slot) {
+	delete(r.carry, s)
+	for i, o := range r.order {
+		if o == s {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
 }
 
 // heldSuffix returns the trailing part of s that could still become a

@@ -52,6 +52,11 @@ providers:
   slow:     { base_url: "` + up.URL + `/slow/v1", api_key_env: "", timeout_seconds: 1 }
   down:     { base_url: "` + up.URL + `/503/v1", api_key_env: "" }
   nousage:  { base_url: "` + up.URL + `/no-usage/v1", api_key_env: "" }
+  unauth:   { base_url: "` + up.URL + `/401/v1", api_key_env: "" }
+  stall:    { base_url: "` + up.URL + `/stall/v1", api_key_env: "", timeout_seconds: 1 }
+  paced:    { base_url: "` + up.URL + `/v1", api_key_env: "", timeout_seconds: 1 }
+  strict:   { base_url: "` + up.URL + `/strict/v1", api_key_env: "", stream_usage: false }
+  huge:     { base_url: "` + up.URL + `/huge/v1", api_key_env: "" }
 model_routes:
   fast:       { primary: { provider: main, model: up-model-a, input_cost_per_1m: 1, output_cost_per_1m: 2 } }
   local:      { primary: { provider: keyless, model: up-local } }
@@ -59,10 +64,15 @@ model_routes:
   down-route: { primary: { provider: down, model: up-down } }
   nousage:    { primary: { provider: nousage, model: up-nousage } }
   restricted: { primary: { provider: main, model: up-restricted } }
+  unauth-route: { primary: { provider: unauth, model: up-unauth } }
+  stall-route:  { primary: { provider: stall, model: up-stall } }
+  paced-route:  { primary: { provider: paced, model: up-paced } }
+  strict-route: { primary: { provider: strict, model: up-strict } }
+  huge-route:   { primary: { provider: huge, model: up-huge } }
 virtual_keys:
   - name: test-key
     key: ` + clientKey + `
-    allowed_models: [fast, local, slow-route, down-route, nousage]
+    allowed_models: [fast, local, slow-route, down-route, nousage, unauth-route, stall-route, paced-route, strict-route, huge-route]
   - name: pii-redact
     key: ` + piiRedactKey + `
     allowed_models: [fast, nousage]

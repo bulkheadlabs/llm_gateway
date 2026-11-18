@@ -43,15 +43,28 @@ type Provider struct {
 	BaseURL        string `yaml:"base_url"`
 	APIKeyEnv      string `yaml:"api_key_env"`
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	// StreamUsage (default true) makes the gateway add
+	// stream_options.include_usage to streaming requests. Set it to false for
+	// providers that reject the field; usage is then estimated unless the
+	// client asked for it itself.
+	StreamUsage *bool `yaml:"stream_usage"`
 
 	// APIKey is resolved from the APIKeyEnv environment variable at load time.
 	// It is never read from YAML and must never be logged.
 	APIKey string `yaml:"-"`
 }
 
-// Timeout returns the provider timeout as a duration.
+// Timeout is how long the gateway waits for the provider's response headers,
+// and then for each further piece of the body. It does not cap the total
+// duration of a response that keeps arriving.
 func (p Provider) Timeout() time.Duration {
 	return time.Duration(p.TimeoutSeconds) * time.Second
+}
+
+// RequestsStreamUsage reports whether streaming requests to this provider ask
+// for a final usage chunk.
+func (p Provider) RequestsStreamUsage() bool {
+	return p.StreamUsage == nil || *p.StreamUsage
 }
 
 // Target is one concrete (provider, upstream model) a route can send to.

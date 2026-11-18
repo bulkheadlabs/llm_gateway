@@ -219,3 +219,67 @@ func TestHeldSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreBodyToolCalls(t *testing.T) {
+	m := mappingFor(t, "jane@acme.io")
+	body := []byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"send","arguments":"{\"to\":\"[EMAIL_1]\"}"}}]}}]}`)
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct{ Name, Arguments string }
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(m.RestoreBody(body), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	tc := parsed.Choices[0].Message.ToolCalls[0]
+	if tc.Function.Arguments != `{"to":"jane@acme.io"}` || tc.ID != "c1" || tc.Function.Name != "send" {
+		t.Errorf("tool call = %+v", tc)
+	}
+}
+
+func TestStreamRestoreToolCallArguments(t *testing.T) {
+	m := mappingFor(t, "jane@acme.io")
+	r := m.NewStreamRestorer()
+	mk := func(args string, finish string) []byte {
+		ch := map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": args}}}}}
+		if finish != "" {
+			ch = map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}
+		}
+		b, _ := json.Marshal(map[string]any{"choices": []any{ch}})
+		return b
+	}
+	var args strings.Builder
+	collect := func(p []byte) {
+		var c struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []struct {
+						Function struct{ Arguments string }
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(p, &c); err != nil {
+			t.Fatalf("%v: %s", err, p)
+		}
+		for _, ch := range c.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+	for _, p := range [][]byte{mk(`{"to":"[EM`, ""), mk(`AIL_1]","cc":"[EMAIL`, ""), mk("", "tool_calls")} {
+		collect(r.Chunk(p))
+	}
+	for _, p := range r.Final() {
+		collect(p)
+	}
+	if got := args.String(); got != `{"to":"jane@acme.io","cc":"[EMAIL` {
+		t.Errorf("arguments = %q", got)
+	}
+}

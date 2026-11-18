@@ -143,3 +143,23 @@ func TestLuhn(t *testing.T) {
 		}
 	}
 }
+
+func TestCardNextToOtherNumbers(t *testing.T) {
+	runCases(t, Card, []detCase{
+		{"card 4111 1111 1111 1111 123", []string{"4111 1111 1111 1111"}},
+		{"order 12 4111111111111111", []string{"4111111111111111"}},
+		{"card 4111111111111111 0525", []string{"4111111111111111"}},
+		{"4111-1111-1111-1111 exp 05/25", []string{"4111-1111-1111-1111"}},
+		{"amex 3782 822463 10005, cvv 1234", []string{"3782 822463 10005"}},
+		// negatives: lists of short numbers must not pass Luhn by chance
+		{"scores 10 20 30 40 50 60 70 80 90", nil},
+		{"ids 4111111111111111999", nil},
+	})
+}
+
+func TestPhoneFollowedByNumber(t *testing.T) {
+	runCases(t, Phone, []detCase{
+		{"call +1 415 555 0132 12345", []string{"+1 415 555 0132"}},
+		{"+44 20 7946 0958 12345", []string{"+44 20 7946 0958"}},
+	})
+}

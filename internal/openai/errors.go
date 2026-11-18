@@ -47,13 +47,21 @@ func (e *APIError) Write(w http.ResponseWriter) {
 	WriteError(w, e.Status, e.Type, e.Code, e.Message)
 }
 
-// WriteError writes an OpenAI-style JSON error response.
-func WriteError(w http.ResponseWriter, status int, typ, code, msg string) {
-	body := ErrorBody{Error: ErrorDetail{Message: msg, Type: typ}}
-	if code != "" {
+// Envelope returns the error as an OpenAI JSON error envelope, as also sent
+// in a `data:` event when a stream fails after it started.
+func (e *APIError) Envelope() []byte {
+	body := ErrorBody{Error: ErrorDetail{Message: e.Message, Type: e.Type}}
+	if e.Code != "" {
+		code := e.Code
 		body.Error.Code = &code
 	}
+	b, _ := json.Marshal(body)
+	return b
+}
+
+// WriteError writes an OpenAI-style JSON error response.
+func WriteError(w http.ResponseWriter, status int, typ, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(append(NewError(status, typ, code, msg).Envelope(), '\n'))
 }

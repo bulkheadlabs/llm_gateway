@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/velocebackend/llm_gateway/internal/openai"
@@ -15,7 +16,8 @@ type Mapping struct {
 	original map[string]string          // placeholder -> original value
 	byValue  map[Kind]map[string]string // kind -> original value -> placeholder
 	next     map[Kind]int
-	counts   map[Kind]int // replacements made, per kind
+	counts   map[Kind]int    // replacements made, per kind
+	reserved map[string]bool // placeholder-like text already in the input
 }
 
 func newMapping() *Mapping {
@@ -24,11 +26,24 @@ func newMapping() *Mapping {
 		byValue:  map[Kind]map[string]string{},
 		next:     map[Kind]int{},
 		counts:   map[Kind]int{},
+		reserved: map[string]bool{},
 	}
 }
 
-// placeholder returns the placeholder for value, allocating the next number
-// for its kind on first sight.
+// reserve marks placeholder-like text the client wrote itself (for example a
+// literal "[EMAIL_1]" in a template), so generated placeholders skip those
+// numbers and restore never confuses the two.
+func (m *Mapping) reserve(raw []byte) {
+	if !bytes.Contains(raw, []byte("_")) {
+		return
+	}
+	for _, ph := range placeholderRe.FindAll(raw, -1) {
+		m.reserved[string(ph)] = true
+	}
+}
+
+// placeholder returns the placeholder for value, allocating the next free
+// number for its kind on first sight.
 func (m *Mapping) placeholder(k Kind, value string) string {
 	vals := m.byValue[k]
 	if vals == nil {
@@ -39,8 +54,14 @@ func (m *Mapping) placeholder(k Kind, value string) string {
 	if ph, ok := vals[value]; ok {
 		return ph
 	}
-	m.next[k]++
-	ph := fmt.Sprintf("[%s_%d]", k, m.next[k])
+	var ph string
+	for {
+		m.next[k]++
+		ph = fmt.Sprintf("[%s_%d]", k, m.next[k])
+		if !m.reserved[ph] {
+			break
+		}
+	}
 	vals[value] = ph
 	m.original[ph] = value
 	return ph
@@ -88,14 +109,27 @@ func (m *Mapping) RedactString(s string) (string, bool) {
 	return b.String(), true
 }
 
-// RedactRequest returns a copy of req whose message contents (plain strings
-// and "text" content parts) have sensitive values replaced by numbered
-// placeholders, plus the mapping needed to restore them. Placeholders are
-// numbered per kind in order of first appearance across all messages, and a
-// repeated value reuses its placeholder. req itself is not modified, and
-// messages without findings keep their original bytes.
+// RedactRequest returns a copy of req with sensitive values replaced by
+// numbered placeholders in every field that carries free text: message
+// contents (plain strings and "text" content parts), string values inside
+// assistant tool_calls and function_call arguments, and the top-level "user"
+// field. It also returns the mapping needed to restore them.
+//
+// Placeholders are numbered per kind in order of first appearance, a repeated
+// value reuses its placeholder, and numbers the client already wrote as
+// literal placeholders are skipped. req itself is not modified, and fields
+// without findings keep their original bytes. Message "name" fields are left
+// alone: providers restrict them to [A-Za-z0-9_-], so they cannot hold an
+// email, and a placeholder would make them invalid.
 func RedactRequest(req *openai.ChatRequest) (*openai.ChatRequest, *Mapping, error) {
 	m := newMapping()
+	for _, msg := range req.Messages {
+		m.reserve(msg.Content)
+		m.reserve(msg.Extra["tool_calls"])
+		m.reserve(msg.Extra["function_call"])
+	}
+	m.reserve(req.Extra["user"])
+
 	out := *req
 	out.Messages = make([]openai.Message, len(req.Messages))
 	for i, msg := range req.Messages {
@@ -104,9 +138,112 @@ func RedactRequest(req *openai.ChatRequest) (*openai.ChatRequest, *Mapping, erro
 			return nil, nil, fmt.Errorf("message %d: %w", i, err)
 		}
 		msg.Content = content
+		if msg.Extra, err = m.redactCalls(msg.Extra); err != nil {
+			return nil, nil, fmt.Errorf("message %d: %w", i, err)
+		}
 		out.Messages[i] = msg
 	}
+
+	var user string
+	if raw, ok := req.Extra["user"]; ok && json.Unmarshal(raw, &user) == nil {
+		if red, changed := m.RedactString(user); changed {
+			out.Extra = maps.Clone(req.Extra)
+			out.Extra["user"], _ = marshalNoEscape(red)
+		}
+	}
 	return &out, m, nil
+}
+
+// redactCalls redacts the arguments of a message's tool_calls and legacy
+// function_call. It returns extra itself when nothing changed, else a copy.
+func (m *Mapping) redactCalls(extra map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	out, cloned := extra, false
+	set := func(k string, v json.RawMessage) {
+		if !cloned {
+			out, cloned = maps.Clone(extra), true
+		}
+		out[k] = v
+	}
+	if raw := extra["tool_calls"]; !isJSONNull(raw) {
+		var calls []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &calls); err != nil {
+			return nil, fmt.Errorf("tool_calls: %w", err)
+		}
+		changed := false
+		for i, call := range calls {
+			fn, ok, err := m.redactFunction(call["function"])
+			if err != nil {
+				return nil, fmt.Errorf("tool_calls[%d].function: %w", i, err)
+			}
+			if ok {
+				call["function"] = fn
+				changed = true
+			}
+		}
+		if changed {
+			enc, err := marshalNoEscape(calls)
+			if err != nil {
+				return nil, err
+			}
+			set("tool_calls", enc)
+		}
+	}
+	if raw := extra["function_call"]; !isJSONNull(raw) {
+		fn, ok, err := m.redactFunction(raw)
+		if err != nil {
+			return nil, fmt.Errorf("function_call: %w", err)
+		}
+		if ok {
+			set("function_call", fn)
+		}
+	}
+	return out, nil
+}
+
+// redactFunction redacts the "arguments" string of a {"name", "arguments"}
+// object, reporting whether it changed.
+func (m *Mapping) redactFunction(raw json.RawMessage) (json.RawMessage, bool, error) {
+	if isJSONNull(raw) {
+		return raw, false, nil
+	}
+	var fn map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fn); err != nil {
+		return nil, false, err
+	}
+	var args string
+	if json.Unmarshal(fn["arguments"], &args) != nil {
+		return raw, false, nil
+	}
+	red, changed := m.redactArguments(args)
+	if !changed {
+		return raw, false, nil
+	}
+	fn["arguments"], _ = marshalNoEscape(red)
+	enc, err := marshalNoEscape(fn)
+	return enc, err == nil, err
+}
+
+// redactArguments redacts the string values of JSON-encoded tool arguments,
+// keeping keys, numbers and escapes valid. Arguments that are not a JSON
+// document are redacted as plain text. Validity is checked first so a failed
+// rewrite never leaves half-counted replacements in the mapping.
+func (m *Mapping) redactArguments(args string) (string, bool) {
+	if !json.Valid([]byte(args)) {
+		return m.RedactString(args)
+	}
+	out, changed, err := rewriteJSONStrings([]byte(args), m.RedactString)
+	if err != nil {
+		return m.RedactString(args)
+	}
+	if !changed {
+		return args, false
+	}
+	return string(out), true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) == 0 || bytes.Equal(t, []byte("null"))
 }
 
 func (m *Mapping) redactContent(raw json.RawMessage) (json.RawMessage, error) {

@@ -116,3 +116,68 @@ func TestRedactKeepsHTMLUnescaped(t *testing.T) {
 		t.Errorf("content = %s", got)
 	}
 }
+
+func TestRedactToolCallsAndUser(t *testing.T) {
+	req := parseReq(t, `{"model":"m","user":"jane@acme.io","messages":[
+		{"role":"user","content":"email bob"},
+		{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"send","arguments":"{\"to\":\"bob@x.com\",\"note\":\"line\\n4111 1111 1111 1111\",\"n\":1.50,\"ok\":true,\"tags\":[\"a\",null]}"}}]},
+		{"role":"assistant","function_call":{"name":"legacy","arguments":"not json bob@x.com"}}]}`)
+	red, m, err := RedactRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.Marshal(red)
+	for _, raw := range []string{"jane@acme.io", "bob@x.com", "4111 1111"} {
+		if bytes.Contains(out, []byte(raw)) {
+			t.Errorf("raw %q forwarded: %s", raw, out)
+		}
+	}
+	if m.Total() != 4 {
+		t.Errorf("total = %d, want 4 (email in each of the two calls, card, user)", m.Total())
+	}
+	if got := red.Extra["user"]; string(got) != `"[EMAIL_2]"` {
+		t.Errorf("user = %s", got)
+	}
+	var calls []struct {
+		Function struct{ Arguments string } `json:"function"`
+	}
+	if err := json.Unmarshal(red.Messages[1].Extra["tool_calls"], &calls); err != nil {
+		t.Fatal(err)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments no longer JSON: %v: %s", err, calls[0].Function.Arguments)
+	}
+	if args["to"] != "[EMAIL_1]" || args["note"] != "line\n[CARD_1]" || args["n"] != 1.5 || args["ok"] != true {
+		t.Errorf("arguments = %v", args)
+	}
+	if !strings.Contains(calls[0].Function.Arguments, `"n":1.50`) {
+		t.Errorf("number text not preserved: %s", calls[0].Function.Arguments)
+	}
+	if !bytes.Contains(req.Messages[1].Extra["tool_calls"], []byte("bob@x.com")) || !bytes.Contains(req.Extra["user"], []byte("jane")) {
+		t.Error("original request was modified")
+	}
+}
+
+func TestRedactSkipsUserWrittenPlaceholders(t *testing.T) {
+	req := parseReq(t, `{"model":"m","messages":[{"role":"user","content":"Fill [EMAIL_1] and [EMAIL_3] in the template, then send it to jane@acme.io and bob@x.com"}]}`)
+	red, m, err := RedactRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Fill [EMAIL_1] and [EMAIL_3] in the template, then send it to [EMAIL_2] and [EMAIL_4]"
+	if got := red.Messages[0].ContentText(); got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if got := m.RestoreString("[EMAIL_1] [EMAIL_2]"); got != "[EMAIL_1] jane@acme.io" {
+		t.Errorf("restore = %q", got)
+	}
+}
+
+func TestRewriteJSONStringsRejectsNonDocuments(t *testing.T) {
+	for _, in := range []string{`{} {}`, `{"a":1`, `not json`, ``} {
+		if _, _, err := rewriteJSONStrings([]byte(in), func(s string) (string, bool) { return s, false }); err == nil {
+			t.Errorf("%q: expected error", in)
+		}
+	}
+}

@@ -1,7 +1,7 @@
 ## 1. Failover engine (`internal/router`)
 - [ ] 1.1 Build ordered target list `[primary, fallbacks...]` per alias
-- [ ] 1.2 Classify outcomes: retryable (`429`, `500`, `502`, `503`, dial/connect timeout, first-byte timeout) vs terminal (2xx, other 4xx/5xx)
-- [ ] 1.3 Separate connect timeout and first-byte (response header) timeout per provider; overall request still bounded by `timeout_seconds`
+- [ ] 1.2 Classify outcomes: retryable (`429`, `500`, `502`, `503`, `upstream_auth_failed` from a provider `401`/`403`, dial/connect timeout, first-byte timeout) vs terminal (2xx, other 4xx/5xx)
+- [ ] 1.3 Separate connect timeout and first-byte (response header) timeout per provider; after the first byte `timeout_seconds` bounds each gap between body reads, not the total response time (see `fix-review-findings`)
 - [ ] 1.4 Re-encode body per attempt with the target's upstream `model`; inject that provider's credential
 - [ ] 1.5 Drain/close failed upstream bodies; respect client cancellation (stop trying when the client disconnects)
 - [ ] 1.6 Commit point: once headers are written to the client, never fail over

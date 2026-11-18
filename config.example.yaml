@@ -20,7 +20,8 @@ providers:
   local_ollama:
     base_url: "http://localhost:11434/v1"
     api_key_env: ""            # empty = no Authorization header
-    timeout_seconds: 60
+    timeout_seconds: 60        # max wait for the first byte and between chunks, not for the whole reply
+    stream_usage: true         # false for providers that reject stream_options (usage is then estimated)
 
 model_routes:
   fast-classifier:

@@ -6,9 +6,12 @@
 //
 //	http://host/v1                      -> ok
 //	http://host/429/v1                  -> always 429
-//	http://host/500/v1, /502/v1, /503/v1, /400/v1
+//	http://host/500/v1, /502/v1, /503/v1, /400/v1, /401/v1, /403/v1
 //	http://host/slow/v1                 -> wait SlowDelay, then ok
 //	http://host/no-usage/v1             -> ok, but never report usage
+//	http://host/stall/v1                -> stream the first chunk, then go silent
+//	http://host/strict/v1               -> 400 if the request has stream_options
+//	http://host/huge/v1                 -> ok with a reply of more than 32 MiB
 //
 // Streaming is chosen by the request's "stream" field.
 package mockupstream
@@ -106,8 +109,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	switch mode {
-	case "400", "429", "500", "502", "503":
-		code := map[string]int{"400": 400, "429": 429, "500": 500, "502": 502, "503": 503}[mode]
+	case "400", "401", "403", "429", "500", "502", "503":
+		code := map[string]int{"400": 400, "401": 401, "403": 403, "429": 429, "500": 500, "502": 502, "503": 503}[mode]
 		writeJSON(w, code, map[string]any{"error": map[string]any{
 			"message": fmt.Sprintf("mock %d", code), "type": "mock_error", "code": mode,
 		}})
@@ -122,7 +125,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
-	case "ok", "no-usage":
+	case "strict":
+		if strings.Contains(string(body), `"stream_options"`) {
+			writeJSON(w, 400, map[string]any{"error": map[string]any{
+				"message": "Unrecognized request argument supplied: stream_options", "type": "invalid_request_error",
+			}})
+			return
+		}
+	case "ok", "no-usage", "stall", "huge":
 	default:
 		http.Error(w, "unknown mock mode "+mode, http.StatusNotFound)
 		return
@@ -148,6 +158,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		last = last[:40]
 	}
 	reply := "mock reply to: " + last
+	if mode == "huge" {
+		reply = strings.Repeat("a", 33<<20)
+	}
 	u := usage{PromptTokens: (prompt + 3) / 4, CompletionTokens: (len(reply) + 3) / 4}
 	u.TotalTokens = u.PromptTokens + u.CompletionTokens
 	reportUsage := mode != "no-usage"
@@ -202,6 +215,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for i, word := range words {
+		if i == 1 && mode == "stall" {
+			<-r.Context().Done()
+			return
+		}
 		if i > 0 && s.ChunkInterval > 0 {
 			select {
 			case <-time.After(s.ChunkInterval):
