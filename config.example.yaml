@@ -5,7 +5,7 @@ server:
   port: 8081
   admin_user: "admin"
   admin_password: "changeme"   # change before exposing /admin
-  db_path: "./gateway.db"
+  db_path: "./gateway.db"       # SQLite cost ledger (created on first start)
   max_body_bytes: 1048576      # 1 MiB request body limit
 
 providers:
@@ -35,7 +35,8 @@ virtual_keys:
   - name: "support-bot-prod"
     key: "sk-gw-support-001"
     allowed_models: ["fast-classifier"]
-    max_daily_usd: 5.00
+    max_daily_usd: 5.00        # USD cap per UTC day; 0 or absent = unlimited (402 budget_exceeded when reached)
+    max_monthly_usd: 100.00    # USD cap per UTC calendar month; 0 or absent = unlimited
     pii_redaction: true        # mask emails, phones, cards, SSNs, secrets before forwarding
     pii_restore: false         # put original values back into the response (requires pii_redaction)
     cache_ttl_seconds: 3600

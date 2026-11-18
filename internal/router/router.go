@@ -111,7 +111,8 @@ type Result struct {
 	Attempts []Attempt
 }
 
-// CostUSD prices the request with the serving target's per-1M token prices.
+// CostUSD prices the request with the serving target's per-1M token prices,
+// rounded to 6 decimal places.
 func (res Result) CostUSD() float64 {
 	return res.Target.CostUSD(res.Usage.PromptTokens, res.Usage.CompletionTokens)
 }

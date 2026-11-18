@@ -40,6 +40,7 @@ virtual_keys:
     key: "sk-gw-support-001"
     allowed_models: ["fast-classifier"]
     max_daily_usd: 5.00
+    max_monthly_usd: 100
     pii_redaction: true
     cache_ttl_seconds: 3600
 `
@@ -54,6 +55,9 @@ func TestParseValid(t *testing.T) {
 	cfg, err := Parse([]byte(validYAML), fullEnv)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if k := cfg.VirtualKeys[0]; k.MaxDailyUSD != 5 || k.MaxMonthlyUSD != 100 {
+		t.Errorf("budgets = %v/%v, want 5/100", k.MaxDailyUSD, k.MaxMonthlyUSD)
 	}
 	if got := len(cfg.Providers); got != 3 {
 		t.Errorf("providers = %d, want 3", got)
@@ -72,9 +76,6 @@ func TestParseValid(t *testing.T) {
 	}
 	if got := cfg.Providers["groq"].ConnectTimeout(); got != DefaultConnectTimeoutSeconds*time.Second {
 		t.Errorf("groq connect timeout default = %v", got)
-	}
-	if got := (Target{InputCostPer1M: 0.15, OutputCostPer1M: 0.60}).CostUSD(1_000_000, 500_000); got != 0.45 {
-		t.Errorf("cost = %v, want 0.45", got)
 	}
 	r := cfg.ModelRoutes["fast-classifier"]
 	if ts := r.Targets(); len(ts) != 3 || ts[0].Provider != "groq" || ts[2].Model != "qwen2.5:7b" {
@@ -194,6 +195,13 @@ func TestValidationFailures(t *testing.T) {
 			wantErr: []string{"pii_restore requires pii_redaction"},
 		},
 		{
+			name: "negative monthly budget",
+			mutate: func(s string) string {
+				return strings.Replace(s, "max_monthly_usd: 100", "max_monthly_usd: -1", 1)
+			},
+			wantErr: []string{`"support-bot-prod"`, "max_monthly_usd must not be negative"},
+		},
+		{
 			name: "bad base url",
 			mutate: func(s string) string {
 				return strings.Replace(s, `"http://localhost:11434/v1"`, `"localhost:11434/v1"`, 1)
@@ -228,5 +236,26 @@ func TestValidationFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTargetCostUSD(t *testing.T) {
+	cases := []struct {
+		name      string
+		in, out   int
+		inP, outP float64
+		want      float64
+	}{
+		{"spec example", 1000, 200, 0.15, 0.60, 0.00027},
+		{"millions", 1_000_000, 500_000, 0.15, 0.60, 0.45},
+		{"free local model", 12345, 6789, 0, 0, 0},
+		{"rounds below half a micro-dollar to 0", 1, 0, 0.4, 0, 0},
+		{"rounds half up to 6 decimals", 3, 0, 0.5, 0, 0.000002},
+	}
+	for _, c := range cases {
+		got := Target{InputCostPer1M: c.inP, OutputCostPer1M: c.outP}.CostUSD(c.in, c.out)
+		if got != c.want {
+			t.Errorf("%s: CostUSD(%d, %d) at %v/%v = %v, want %v", c.name, c.in, c.out, c.inP, c.outP, got, c.want)
+		}
 	}
 }

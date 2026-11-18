@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -85,9 +86,16 @@ type Target struct {
 	OutputCostPer1M float64 `yaml:"output_cost_per_1m"`
 }
 
-// CostUSD prices a request at this target's per-1M token prices.
+// CostUSD prices a request at this target's per-1M token prices, rounded to
+// 6 decimal places.
 func (t Target) CostUSD(promptTokens, completionTokens int) float64 {
-	return (float64(promptTokens)*t.InputCostPer1M + float64(completionTokens)*t.OutputCostPer1M) / 1e6
+	return RoundUSD((float64(promptTokens)*t.InputCostPer1M + float64(completionTokens)*t.OutputCostPer1M) / 1e6)
+}
+
+// RoundUSD rounds a USD amount to 6 decimal places, the precision the
+// ledger stores.
+func RoundUSD(usd float64) float64 {
+	return math.Round(usd*1e6) / 1e6
 }
 
 // Route maps a logical model alias to a primary target and ordered fallbacks.
@@ -111,6 +119,7 @@ type VirtualKey struct {
 	Key             string   `yaml:"key"`
 	AllowedModels   []string `yaml:"allowed_models"`
 	MaxDailyUSD     float64  `yaml:"max_daily_usd"`
+	MaxMonthlyUSD   float64  `yaml:"max_monthly_usd"`
 	PIIRedaction    bool     `yaml:"pii_redaction"`
 	PIIRestore      bool     `yaml:"pii_restore"`
 	CacheTTLSeconds int      `yaml:"cache_ttl_seconds"`
@@ -269,6 +278,9 @@ func (c *Config) Validate(getenv func(string) string) error {
 		}
 		if k.MaxDailyUSD < 0 {
 			add("virtual key %q: max_daily_usd must not be negative", label)
+		}
+		if k.MaxMonthlyUSD < 0 {
+			add("virtual key %q: max_monthly_usd must not be negative", label)
 		}
 		if k.PIIRestore && !k.PIIRedaction {
 			add("virtual key %q: pii_restore requires pii_redaction", label)

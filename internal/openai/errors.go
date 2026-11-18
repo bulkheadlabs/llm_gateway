@@ -13,6 +13,8 @@ const (
 	TypeNotFound       = "not_found_error"
 	TypeUpstream       = "upstream_error"
 	TypeServer         = "server_error"
+	// TypeInsufficientQuota is OpenAI's type for exhausted spend limits.
+	TypeInsufficientQuota = "insufficient_quota"
 )
 
 // ErrorBody is the OpenAI-compatible error envelope.

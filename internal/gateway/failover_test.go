@@ -122,6 +122,9 @@ func TestFailoverOnRateLimit(t *testing.T) {
 	if got := strings.Join(outcomes(c), ","); got != "ratelimit:rate_limited,ok:served" {
 		t.Errorf("attempts = %s", got)
 	}
+	if le := c.LedgerEntry(); le.FailoverFrom != "ratelimit" || le.Attempts != 2 || le.Provider != "ok" || le.CostUSD != c.Result.CostUSD() || le.Status != 200 {
+		t.Errorf("ledger entry = %+v", le)
+	}
 	u := c.Result.Usage
 	want := (float64(u.PromptTokens)*1000 + float64(u.CompletionTokens)*2000) / 1e6
 	if u.TotalTokens == 0 || math.Abs(c.Result.CostUSD()-want) > 1e-12 {
@@ -173,6 +176,10 @@ func TestClientErrorNotRetried(t *testing.T) {
 	}
 	if resp.Header.Get("X-Gateway-Provider") != "bad" || resp.Header.Get("X-Gateway-Attempts") != "1" {
 		t.Errorf("headers provider=%q attempts=%q", resp.Header.Get("X-Gateway-Provider"), resp.Header.Get("X-Gateway-Attempts"))
+	}
+	// The provider's own error reached the client, so it is the serving provider.
+	if le := e.call(t).LedgerEntry(); le.Provider != "bad" || le.Status != 400 || le.CostUSD != 0 {
+		t.Errorf("ledger entry = %+v", le)
 	}
 }
 
@@ -310,7 +317,12 @@ func TestSingleTargetErrorReportsAttempts(t *testing.T) {
 	if resp.Header.Get("X-Gateway-Attempts") != "1" || resp.Header.Get("X-Gateway-Provider") != "" {
 		t.Errorf("attempts %q provider %q", resp.Header.Get("X-Gateway-Attempts"), resp.Header.Get("X-Gateway-Provider"))
 	}
-	if c := e.call(t); !c.Result.Attempts[0].Sent || !c.Result.Attempts[0].MayBeBilled() {
+	c := e.call(t)
+	if !c.Result.Attempts[0].Sent || !c.Result.Attempts[0].MayBeBilled() {
 		t.Errorf("timed-out attempt should be sent and possibly billed: %+v", c.Result.Attempts[0])
+	}
+	// No provider served the request, so the ledger names none.
+	if le := c.LedgerEntry(); le.Provider != "" || le.UpstreamModel != "" || le.CostUSD != 0 || le.Status != 504 || le.ErrorCode != "upstream_timeout" || le.Attempts != 1 {
+		t.Errorf("ledger entry = %+v", le)
 	}
 }
