@@ -12,6 +12,9 @@
 //	http://host/stall/v1                -> stream the first chunk, then go silent
 //	http://host/strict/v1               -> 400 if the request has stream_options
 //	http://host/huge/v1                 -> ok with a reply of more than 32 MiB
+//	http://host/cutbody/v1              -> 200 headers, then the body breaks off
+//
+// 429 responses carry Retry-After: 7 and X-Ratelimit-Remaining-Requests: 0.
 //
 // Streaming is chosen by the request's "stream" field.
 package mockupstream
@@ -111,6 +114,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case "400", "401", "403", "429", "500", "502", "503":
 		code := map[string]int{"400": 400, "401": 401, "403": 403, "429": 429, "500": 500, "502": 502, "503": 503}[mode]
+		w.Header().Set("X-Request-Id", "mock-err-"+mode)
+		if code == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "7")
+			w.Header().Set("X-Ratelimit-Remaining-Requests", "0")
+		}
 		writeJSON(w, code, map[string]any{"error": map[string]any{
 			"message": fmt.Sprintf("mock %d", code), "type": "mock_error", "code": mode,
 		}})
@@ -132,6 +140,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}})
 			return
 		}
+	case "cutbody":
+		// Declare more body than is sent; the server then drops the
+		// connection and the client sees an unexpected EOF.
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "mock-cut")
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-cut",`)
+		return
 	case "ok", "no-usage", "stall", "huge":
 	default:
 		http.Error(w, "unknown mock mode "+mode, http.StatusNotFound)

@@ -20,16 +20,26 @@ import (
 
 const failoverKey = "sk-gw-failover"
 
-// closedURL returns a base URL nothing listens on (connection refused).
-func closedURL(t *testing.T) string {
+// droppingURL returns a base URL whose server accepts connections and closes
+// them at once, so every request fails without a response. The listener
+// stays open for the whole test, so its port cannot be taken by anyone else.
+func droppingURL(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := l.Addr().String()
-	l.Close()
-	return "http://" + addr + "/v1"
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	return "http://" + l.Addr().String() + "/v1"
 }
 
 // failoverEnv starts a gateway whose routes chain mock modes together.
@@ -48,7 +58,8 @@ providers:
   unauth:    { base_url: "` + u + `/401/v1", api_key_env: "" }
   slow:      { base_url: "` + u + `/slow/v1", api_key_env: "", timeout_seconds: 1 }
   stall:     { base_url: "` + u + `/stall/v1", api_key_env: "", timeout_seconds: 1 }
-  refused:   { base_url: "` + closedURL(t) + `", api_key_env: "", connect_timeout_seconds: 1 }
+  refused:   { base_url: "` + droppingURL(t) + `", api_key_env: "", connect_timeout_seconds: 1 }
+  cut:       { base_url: "` + u + `/cutbody/v1", api_key_env: "" }
 model_routes:
   rl-then-ok:      { primary: { provider: ratelimit, model: m-rl }, fallbacks: [ { provider: ok, model: m-ok, input_cost_per_1m: 1000, output_cost_per_1m: 2000 } ] }
   down-slow-ok:    { primary: { provider: down, model: m-down }, fallbacks: [ { provider: slow, model: m-slow }, { provider: ok, model: m-ok } ] }
@@ -60,10 +71,14 @@ model_routes:
   all-slow:        { primary: { provider: slow, model: a }, fallbacks: [ { provider: slow, model: b } ] }
   stall-then-ok:   { primary: { provider: stall, model: m-stall }, fallbacks: [ { provider: ok, model: m-ok } ] }
   slow-then-ok:    { primary: { provider: slow, model: m-slow }, fallbacks: [ { provider: ok, model: m-ok } ] }
+  cut-then-ok:     { primary: { provider: cut, model: m-cut }, fallbacks: [ { provider: ok, model: m-ok } ] }
+  cut-then-down:   { primary: { provider: cut, model: m-cut }, fallbacks: [ { provider: down, model: m-down } ] }
+  only-rl:         { primary: { provider: ratelimit, model: m-rl } }
+  only-slow:       { primary: { provider: slow, model: m-slow } }
 virtual_keys:
   - name: failover
     key: ` + failoverKey + `
-    allowed_models: [rl-then-ok, down-slow-ok, refused-then-ok, unauth-then-ok, bad-then-ok, all-down, all-rl, all-slow, stall-then-ok, slow-then-ok]
+    allowed_models: [rl-then-ok, down-slow-ok, refused-then-ok, unauth-then-ok, bad-then-ok, all-down, all-rl, all-slow, stall-then-ok, slow-then-ok, cut-then-ok, cut-then-down, only-rl, only-slow]
 `
 	cfg, err := config.Parse([]byte(yaml), func(string) string { return "" })
 	if err != nil {
@@ -221,12 +236,81 @@ func TestClientCancelStopsFailover(t *testing.T) {
 		resp.Body.Close()
 		t.Fatal("expected the client request to be cancelled")
 	}
+	// The observer runs after Forward returned, so no later attempt can start.
 	c := e.call(t)
-	time.Sleep(1500 * time.Millisecond) // longer than the slow provider's timeout
 	if n := e.mock.Calls(); n != 1 {
 		t.Errorf("upstream calls = %d, want 1", n)
 	}
 	if got := strings.Join(outcomes(c), ","); got != "slow:canceled" || c.Status != 499 {
 		t.Errorf("attempts = %s, status = %d", got, c.Status)
+	}
+}
+
+func TestFailedAttemptLeavesNoHeaders(t *testing.T) {
+	e := failoverEnv(t, io.Discard)
+
+	resp := e.post(t, failoverKey, routeBody("cut-then-down", "hi", false))
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusBadGateway || errorCode(t, body) != "all_providers_failed" {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	for _, k := range []string{"X-Gateway-Provider", "X-Gateway-Model", "X-Request-Id"} {
+		if v := resp.Header.Get(k); v != "" {
+			t.Errorf("%s = %q leaked from a failed attempt", k, v)
+		}
+	}
+	if got := resp.Header.Get("X-Gateway-Attempts"); got != "2" {
+		t.Errorf("X-Gateway-Attempts = %q", got)
+	}
+	c := e.call(t)
+	if got := strings.Join(outcomes(c), ","); got != "cut:unavailable,down:upstream_error" {
+		t.Errorf("attempts = %s", got)
+	}
+	if a := c.Result.Attempts; !a[0].MayBeBilled() || a[1].MayBeBilled() {
+		t.Errorf("may be billed: cut=%v down=%v (want true, false)", a[0].MayBeBilled(), a[1].MayBeBilled())
+	}
+
+	resp = e.post(t, failoverKey, routeBody("cut-then-ok", "hi", false))
+	readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Gateway-Provider") != "ok" || resp.Header.Get("X-Request-Id") != "mock-req-1" {
+		t.Errorf("status %d provider %q request id %q", resp.StatusCode, resp.Header.Get("X-Gateway-Provider"), resp.Header.Get("X-Request-Id"))
+	}
+	e.call(t)
+}
+
+func TestRetryAfterForwarded(t *testing.T) {
+	e := failoverEnv(t, io.Discard)
+
+	// Single-target route: the provider's 429 passes through with its headers.
+	resp := e.post(t, failoverKey, routeBody("only-rl", "hi", false))
+	readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "7" ||
+		resp.Header.Get("X-Ratelimit-Remaining-Requests") != "0" {
+		t.Errorf("single: status %d, Retry-After %q, X-Ratelimit-Remaining-Requests %q",
+			resp.StatusCode, resp.Header.Get("Retry-After"), resp.Header.Get("X-Ratelimit-Remaining-Requests"))
+	}
+	e.call(t)
+
+	// Every target rate-limited: the gateway's 429 carries the shortest Retry-After.
+	resp = e.post(t, failoverKey, routeBody("all-rl", "hi", false))
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests || errorCode(t, body) != "all_providers_failed" || resp.Header.Get("Retry-After") != "7" {
+		t.Errorf("all-rl: status %d, Retry-After %q: %s", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+	e.call(t)
+}
+
+func TestSingleTargetErrorReportsAttempts(t *testing.T) {
+	e := failoverEnv(t, io.Discard)
+	resp := e.post(t, failoverKey, routeBody("only-slow", "hi", false))
+	body := readAll(t, resp.Body)
+	if resp.StatusCode != http.StatusGatewayTimeout || errorCode(t, body) != "upstream_timeout" {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("X-Gateway-Attempts") != "1" || resp.Header.Get("X-Gateway-Provider") != "" {
+		t.Errorf("attempts %q provider %q", resp.Header.Get("X-Gateway-Attempts"), resp.Header.Get("X-Gateway-Provider"))
+	}
+	if c := e.call(t); !c.Result.Attempts[0].Sent || !c.Result.Attempts[0].MayBeBilled() {
+		t.Errorf("timed-out attempt should be sent and possibly billed: %+v", c.Result.Attempts[0])
 	}
 }
