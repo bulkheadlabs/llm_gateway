@@ -1,0 +1,40 @@
+# Runs the gateway against the in-repo mock upstream: no API keys needed.
+#   go run ./cmd/mock-upstream -addr :9000
+#   go run ./cmd/llm-gateway -config examples/mock.yaml
+# The mock answers "mock reply to: <last user message>". A path prefix picks a
+# failure mode: http://localhost:9000/429/v1 always answers 429, /503/v1 503.
+
+server:
+  port: 8081
+  db_path: "./mock-gateway.db"
+
+providers:
+  flaky:                         # always rate-limited, to show failover
+    base_url: "http://localhost:9000/429/v1"
+    api_key_env: ""
+  mock:
+    base_url: "http://localhost:9000/v1"
+    api_key_env: ""
+
+model_routes:
+  demo:
+    primary: { provider: "mock", model: "mock-small", input_cost_per_1m: 0.15, output_cost_per_1m: 0.60 }
+  demo-failover:
+    primary: { provider: "flaky", model: "mock-small", input_cost_per_1m: 0.05, output_cost_per_1m: 0.08 }
+    fallbacks:
+      - { provider: "mock", model: "mock-large", input_cost_per_1m: 2.50, output_cost_per_1m: 10.00 }
+
+virtual_keys:
+  - name: "redact-only"
+    key: "sk-gw-demo-redact"
+    allowed_models: ["demo", "demo-failover"]
+    pii_redaction: true
+  - name: "redact-and-restore"
+    key: "sk-gw-demo-restore"
+    allowed_models: ["demo"]
+    pii_redaction: true
+    pii_restore: true
+  - name: "tiny-budget"
+    key: "sk-gw-demo-budget"
+    allowed_models: ["demo"]
+    max_daily_usd: 0.000001
