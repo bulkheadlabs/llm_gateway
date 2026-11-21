@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/velocebackend/llm_gateway/internal/ledger"
-	"github.com/velocebackend/llm_gateway/internal/store"
+	"github.com/bulkheadlabs/llm_gateway/internal/ledger"
+	"github.com/bulkheadlabs/llm_gateway/internal/store"
 )
 
 func openStore(t *testing.T) *store.Store {

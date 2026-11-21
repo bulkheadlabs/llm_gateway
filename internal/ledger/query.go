@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"time"
 
-	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/bulkheadlabs/llm_gateway/internal/config"
 )
 
 // Spend aggregates ledger rows over a time range.

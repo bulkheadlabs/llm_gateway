@@ -4,7 +4,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/bulkheadlabs/llm_gateway/internal/config"
 )
 
 func TestBearerToken(t *testing.T) {

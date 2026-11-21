@@ -15,13 +15,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/velocebackend/llm_gateway/internal/auth"
-	"github.com/velocebackend/llm_gateway/internal/budget"
-	"github.com/velocebackend/llm_gateway/internal/config"
-	"github.com/velocebackend/llm_gateway/internal/ledger"
-	"github.com/velocebackend/llm_gateway/internal/openai"
-	"github.com/velocebackend/llm_gateway/internal/pii"
-	"github.com/velocebackend/llm_gateway/internal/router"
+	"github.com/bulkheadlabs/llm_gateway/internal/auth"
+	"github.com/bulkheadlabs/llm_gateway/internal/budget"
+	"github.com/bulkheadlabs/llm_gateway/internal/config"
+	"github.com/bulkheadlabs/llm_gateway/internal/ledger"
+	"github.com/bulkheadlabs/llm_gateway/internal/openai"
+	"github.com/bulkheadlabs/llm_gateway/internal/pii"
+	"github.com/bulkheadlabs/llm_gateway/internal/router"
 )
 
 // statusClientClosed is logged when the client disconnects before a response.

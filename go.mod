@@ -1,4 +1,4 @@
-module github.com/velocebackend/llm_gateway
+module github.com/bulkheadlabs/llm_gateway
 
 go 1.27.2
 

@@ -18,8 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/velocebackend/llm_gateway/internal/config"
-	"github.com/velocebackend/llm_gateway/internal/openai"
+	"github.com/bulkheadlabs/llm_gateway/internal/config"
+	"github.com/bulkheadlabs/llm_gateway/internal/openai"
 )
 
 // maxUpstreamBody caps how much of a non-streaming upstream body is buffered.

@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/velocebackend/llm_gateway/internal/mockupstream"
+	"github.com/bulkheadlabs/llm_gateway/internal/mockupstream"
 )
 
 func main() {

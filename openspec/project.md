@@ -21,7 +21,7 @@ Source plan: `golang_llm_gateway_poc_plan.md`.
 - SQLite via pure-Go `modernc.org/sqlite` (no CGO), WAL mode, single writer connection
 - `gopkg.in/yaml.v3` for `config.yaml`
 - Benchmarks: `hey` or `vegeta` against an in-repo mock upstream server
-- Module path: `github.com/velocebackend/llm_gateway`
+- Module path: `github.com/bulkheadlabs/llm_gateway`
 
 ## Project Conventions
 
@@ -62,7 +62,7 @@ internal/admin/              # dashboard handler + embedded templates
 - Benchmarks (Milestone 4) measure added proxy latency p50/p99, cache-hit throughput and RSS.
 
 ### Git Workflow
-- Remote: `git@github.com:velocebackend/llm_gateway.git`, default branch `main`.
+- Remote: `git@github.com:bulkheadlabs/llm_gateway.git`, default branch `main`.
 - One OpenSpec change per feature branch (`feat/<change-id>`), merged via PR.
 - Conventional commit prefixes (`feat:`, `fix:`, `test:`, `docs:`, `chore:`).
 - Archive the OpenSpec change (`openspec archive <id> --yes`) after it merges.

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/bulkheadlabs/llm_gateway/internal/config"
 )
 
 // Keys looks up virtual keys in constant time.

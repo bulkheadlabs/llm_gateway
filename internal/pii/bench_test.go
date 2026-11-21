@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/velocebackend/llm_gateway/internal/openai"
+	"github.com/bulkheadlabs/llm_gateway/internal/openai"
 )
 
 // prompt4KiB builds a ~4 KiB support-ticket style prompt with a few PII values.

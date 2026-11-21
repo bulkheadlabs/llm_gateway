@@ -213,7 +213,7 @@ On a route with no fallbacks, a provider's own `429` or `5xx` response is passed
 ## Ledger
 
 `request_logs` in `server.db_path` holds one row per request. Query it with any SQLite client, or expose it
-read-only to an AI assistant with [`mcp-sqlite-guard`](https://github.com/velocebackend/mcp_sqlite_guard),
+read-only to an AI assistant with [`mcp-sqlite-guard`](https://github.com/bulkheadlabs/mcp_sqlite_guard),
 which ships a preset for this database ("what did we spend today?").
 
 ```sql
@@ -256,7 +256,7 @@ Specs live in [`openspec/specs/`](openspec/specs); planned work in [`openspec/ch
 
 ## Related
 
-- [`webhook-relay`](https://github.com/velocebackend/webhook-relay): webhook ingestion with retries and a
+- [`webhook-relay`](https://github.com/bulkheadlabs/webhook-relay): webhook ingestion with retries and a
   dead-letter queue; its optional LLM step can point at this gateway.
-- [`mcp-sqlite-guard`](https://github.com/velocebackend/mcp_sqlite_guard): read-only, audited MCP access to
+- [`mcp-sqlite-guard`](https://github.com/bulkheadlabs/mcp_sqlite_guard): read-only, audited MCP access to
   this gateway's ledger and the relay's job database.

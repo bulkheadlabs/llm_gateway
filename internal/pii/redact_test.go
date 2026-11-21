@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/velocebackend/llm_gateway/internal/openai"
+	"github.com/bulkheadlabs/llm_gateway/internal/openai"
 )
 
 func parseReq(t *testing.T, s string) *openai.ChatRequest {

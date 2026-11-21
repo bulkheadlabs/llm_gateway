@@ -3,9 +3,9 @@ package gateway
 import (
 	"net/http"
 
-	"github.com/velocebackend/llm_gateway/internal/openai"
-	"github.com/velocebackend/llm_gateway/internal/pii"
-	"github.com/velocebackend/llm_gateway/internal/router"
+	"github.com/bulkheadlabs/llm_gateway/internal/openai"
+	"github.com/bulkheadlabs/llm_gateway/internal/pii"
+	"github.com/bulkheadlabs/llm_gateway/internal/router"
 )
 
 // RedactPII is the pre-flight PII stage. For keys with pii_redaction it

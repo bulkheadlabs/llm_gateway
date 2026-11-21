@@ -7,7 +7,7 @@ import (
 	"maps"
 	"strings"
 
-	"github.com/velocebackend/llm_gateway/internal/openai"
+	"github.com/bulkheadlabs/llm_gateway/internal/openai"
 )
 
 // Mapping links placeholders to the original values for one request.

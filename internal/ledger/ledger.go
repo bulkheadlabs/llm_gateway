@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/velocebackend/llm_gateway/internal/config"
+	"github.com/bulkheadlabs/llm_gateway/internal/config"
 )
 
 // Cache statuses.
