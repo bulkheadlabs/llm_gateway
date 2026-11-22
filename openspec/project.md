@@ -20,8 +20,13 @@ Source plan: `golang_llm_gateway_poc_plan.md`.
 - Go (standard library first: `net/http`, `html/template`, `embed`, `crypto/sha256`, `log/slog`)
 - SQLite via pure-Go `modernc.org/sqlite` (no CGO), WAL mode, single writer connection
 - `gopkg.in/yaml.v3` for `config.yaml`
+- `github.com/bulkheadlabs/guardkit` (private, shared by the Bulkhead Labs guards): `pii.Detect` for
+  PII/secret detection, `tokenauth.Set` for constant-time virtual key lookup
 - Benchmarks: `hey` or `vegeta` against an in-repo mock upstream server
 - Module path: `github.com/bulkheadlabs/llm_gateway`
+- One-time setup per machine, so Go fetches the private guardkit module over SSH:
+  `go env -w GOPRIVATE='github.com/bulkheadlabs/*'` and
+  `git config --global url."git@github.com:bulkheadlabs/".insteadOf "https://github.com/bulkheadlabs/"`
 
 ## Project Conventions
 
@@ -45,9 +50,9 @@ Proposed layout:
 cmd/llm-gateway/main.go      # wiring, flags, graceful shutdown
 cmd/mock-upstream/main.go    # OpenAI-compatible mock for tests & benchmarks
 internal/config/             # YAML load, env expansion, validation
-internal/auth/               # virtual key lookup
+internal/auth/               # virtual key lookup (guardkit/tokenauth)
 internal/openai/             # request/response/SSE types
-internal/pii/                # detectors, redactor, restorer
+internal/pii/                # redactor, restorer (detection: guardkit/pii)
 internal/cache/              # key derivation, SQLite-backed store
 internal/router/             # model routes, upstream client, failover
 internal/ledger/             # async request log writer, spend queries
@@ -56,7 +61,8 @@ internal/admin/              # dashboard handler + embedded templates
 ```
 
 ### Testing Strategy
-- Table-driven unit tests for PII detectors, cache key derivation, cost math, config validation.
+- Table-driven unit tests for PII redaction and restore, cache key derivation, cost math, config
+  validation. The detector's own cases live in guardkit; a detection change goes there first.
 - `httptest`-based integration tests using a mock upstream (success, 429, 5xx, slow, SSE).
 - `go test -race ./...` must pass.
 - Benchmarks (Milestone 4) measure added proxy latency p50/p99, cache-hit throughput and RSS.
@@ -101,3 +107,4 @@ Changes 2, 3 and 4 are independent of each other once 1 is merged.
 ## External Dependencies
 - OpenAI-compatible chat completion APIs: OpenAI, Groq, local Ollama (`/v1`).
 - `modernc.org/sqlite`, `gopkg.in/yaml.v3`.
+- `github.com/bulkheadlabs/guardkit` (private repository; needs the GOPRIVATE setup above).

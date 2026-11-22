@@ -7,6 +7,8 @@ import (
 	"maps"
 	"strings"
 
+	guardpii "github.com/bulkheadlabs/guardkit/pii"
+
 	"github.com/bulkheadlabs/llm_gateway/internal/openai"
 )
 
@@ -93,7 +95,7 @@ func (m *Mapping) Original(placeholder string) (string, bool) {
 
 // RedactString replaces every detected sensitive value in s.
 func (m *Mapping) RedactString(s string) (string, bool) {
-	spans := Detect(s)
+	spans := guardpii.Detect(s)
 	if len(spans) == 0 {
 		return s, false
 	}

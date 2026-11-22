@@ -2,53 +2,32 @@
 package auth
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
+	"fmt"
 	"net/http"
-	"strings"
+
+	"github.com/bulkheadlabs/guardkit/tokenauth"
 
 	"github.com/bulkheadlabs/llm_gateway/internal/config"
 )
 
-// Keys looks up virtual keys in constant time.
-type Keys struct {
-	entries []entry
-}
+// Keys looks up virtual keys in constant time: only each key's SHA-256 is
+// kept, and every entry is compared on each lookup.
+type Keys = tokenauth.Set[*config.VirtualKey]
 
-type entry struct {
-	hash [sha256.Size]byte
-	key  *config.VirtualKey
-}
-
-// NewKeys indexes the configured virtual keys.
+// NewKeys indexes the virtual keys of a validated config. config.Validate
+// rejects empty and duplicate keys, so an error here is a programming error
+// and panics (naming the key, never its token).
 func NewKeys(keys []config.VirtualKey) *Keys {
-	k := &Keys{entries: make([]entry, len(keys))}
+	k := &Keys{}
 	for i := range keys {
-		k.entries[i] = entry{hash: sha256.Sum256([]byte(keys[i].Key)), key: &keys[i]}
+		if err := k.Add(keys[i].Key, &keys[i]); err != nil {
+			panic(fmt.Sprintf("auth: virtual key %q: %v", keys[i].Name, err))
+		}
 	}
 	return k
 }
 
-// Lookup returns the virtual key matching token. Every configured key is
-// compared (over fixed-length hashes) so timing does not reveal which matched.
-func (k *Keys) Lookup(token string) (*config.VirtualKey, bool) {
-	h := sha256.Sum256([]byte(token))
-	var found *config.VirtualKey
-	for _, e := range k.entries {
-		if subtle.ConstantTimeCompare(h[:], e.hash[:]) == 1 {
-			found = e.key
-		}
-	}
-	return found, found != nil
-}
-
 // BearerToken extracts the token from an `Authorization: Bearer <token>` header.
 func BearerToken(r *http.Request) (string, bool) {
-	h := r.Header.Get("Authorization")
-	scheme, token, ok := strings.Cut(h, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	token = strings.TrimSpace(token)
-	return token, token != ""
+	return tokenauth.BearerToken(r.Header.Get("Authorization"))
 }

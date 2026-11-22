@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	guardpii "github.com/bulkheadlabs/guardkit/pii"
 )
 
+// placeholderRe lists every kind guardpii.Kinds holds (TestRestoreCoversEveryKind).
 var placeholderRe = regexp.MustCompile(`\[(?:EMAIL|PHONE|CARD|SSN|SECRET)_\d+\]`)
 
 // maxPlaceholderLen bounds how much text the stream restorer may hold back
@@ -354,7 +357,7 @@ func heldSuffix(s string) string {
 // "KIND_<digits>" for a known kind.
 func isPlaceholderPrefix(s string) bool {
 	name, num, hasUnderscore := strings.Cut(s, "_")
-	for _, k := range Kinds {
+	for _, k := range guardpii.Kinds {
 		kind := string(k)
 		if hasUnderscore {
 			if name == kind {
@@ -369,7 +372,7 @@ func isPlaceholderPrefix(s string) bool {
 
 func isDigits(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if !isDigit(s[i]) {
+		if s[i] < '0' || s[i] > '9' {
 			return false
 		}
 	}

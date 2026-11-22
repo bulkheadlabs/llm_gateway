@@ -27,10 +27,12 @@ provider when the first one is rate-limited or down.
   are never sent back. Each key has a model allowlist.
 - **Model aliases.** Clients ask for `fast-classifier`; the config decides which provider and model serve it.
 - **PII redaction.** Emails, phone numbers, Luhn-valid card numbers, US SSNs and common secrets (OpenAI and
-  Anthropic-style keys, GitHub, Slack, AWS, Google keys, JWTs, bearer tokens) are replaced with numbered
-  placeholders in messages, tool-call arguments and the `user` field before the request leaves.
-  Detection is pattern-based (regular expressions plus checks such as Luhn), not a language model; names and
-  street addresses are not detected.
+  Anthropic-style keys, GitHub, Slack, Stripe, AWS, Google keys, JWTs, bearer tokens, `api_key=…`-style
+  values) are replaced with numbered placeholders in messages, tool-call arguments and the `user` field
+  before the request leaves. Detection is pattern-based (regular expressions plus checks such as Luhn), not a
+  language model; names and street addresses are not detected. The detector is
+  [guardkit](https://github.com/bulkheadlabs/guardkit)'s, shared with the other Bulkhead Labs guards, so
+  they all find the same values ([what changed](#detection-changes-with-guardkit)).
 - **Optional restore.** With `pii_restore: true`, placeholders in the reply are swapped back for the original
   values, including placeholders split across streamed chunks.
 - **Budgets.** Hard per-key caps per UTC day and per UTC month. Over the cap, the request gets `402
@@ -49,7 +51,16 @@ provider when the first one is rate-limited or down.
 The repo includes a mock OpenAI-compatible upstream and a config that uses it.
 It answers `mock reply to: <your last message>`, so you can see exactly what the provider received.
 
-Build with Go 1.27+:
+Build with Go 1.27+. The gateway depends on the private module `github.com/bulkheadlabs/guardkit`, so Go
+must fetch it over SSH (with a GitHub SSH key that can read it) instead of through proxy.golang.org. Once
+per machine:
+
+```bash
+go env -w GOPRIVATE='github.com/bulkheadlabs/*'
+git config --global url."git@github.com:bulkheadlabs/".insteadOf "https://github.com/bulkheadlabs/"
+```
+
+Then:
 
 ```bash
 make build            # or: go build -o bin/llm-gateway ./cmd/llm-gateway && go build -o bin/mock-upstream ./cmd/mock-upstream
@@ -232,6 +243,20 @@ GROUP BY key_name;
   replace the client's `Authorization` header on the way out; virtual keys never reach a provider.
 - **Redaction is pattern-based.** It catches well-formed emails, phones, cards, SSNs and known secret formats.
   It does not catch names, addresses or free-text identifiers; don't treat it as a guarantee.
+- **Virtual keys are compared in constant time.** Only each key's SHA-256 is kept in memory and every key is
+  compared on each request (guardkit's `tokenauth`), so timing does not reveal which key, if any, matched.
+
+### Detection changes with guardkit
+
+Since the gateway moved to guardkit's shared detector, the same request can be redacted differently:
+
+- **Fewer cards.** A Luhn-valid number counts as a card only if it starts with a card-brand digit 2-6. Numbers
+  starting with 0, 1, 7, 8 or 9 (millisecond timestamps such as `1700000000004`, many ids) are no longer
+  replaced with `[CARD_n]`.
+- **More secrets.** Newly replaced with `[SECRET_n]`: `key=value` and `"key": "value"` secrets whose key
+  names a credential (`api_key=…`, `"password": "…"`, `token: …`; the key itself is kept), bearer tokens from
+  8 characters (was 16), Stripe keys and webhook secrets (`sk_live_…`, `whsec_…`), and AWS temporary keys
+  (`ASIA…`).
 - **Budgets can overshoot slightly.** A request is checked before it is sent, and its cost is known only after
   it finishes, so requests already in flight when a key reaches its cap can push spend a little over it.
 - **No TLS or rate limiting yet.** Run it on a private network or behind a reverse proxy that terminates TLS.
@@ -244,6 +269,9 @@ make test     # go test ./...
 make race     # race detector (needs CGO and a C compiler)
 make lint     # gofmt, go vet, staticcheck if installed
 ```
+
+Building needs the one-time `GOPRIVATE` setup from the [Quickstart](#quickstart-no-api-keys-needed). The PII
+detector's own test cases live in guardkit; this repo tests redaction, placeholders and restore on top of it.
 
 Specs live in [`openspec/specs/`](openspec/specs); planned work in [`openspec/changes/`](openspec/changes).
 
@@ -260,3 +288,5 @@ Specs live in [`openspec/specs/`](openspec/specs); planned work in [`openspec/ch
   dead-letter queue; its optional LLM step can point at this gateway.
 - [`mcp-sqlite-guard`](https://github.com/bulkheadlabs/mcp_sqlite_guard): read-only, audited MCP access to
   this gateway's ledger and the relay's job database.
+- [`guardkit`](https://github.com/bulkheadlabs/guardkit) (private): the PII detector and constant-time key
+  lookup shared by the Bulkhead Labs guards.

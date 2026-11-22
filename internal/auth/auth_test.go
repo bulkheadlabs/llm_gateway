@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bulkheadlabs/llm_gateway/internal/config"
@@ -49,4 +51,14 @@ func TestLookup(t *testing.T) {
 			t.Errorf("unknown key %q accepted", bad)
 		}
 	}
+}
+
+func TestNewKeysRejectsDuplicate(t *testing.T) {
+	defer func() {
+		msg := fmt.Sprint(recover())
+		if !strings.Contains(msg, `"b"`) || strings.Contains(msg, "sk-gw-a") {
+			t.Errorf("panic = %q, want key name b and no token", msg)
+		}
+	}()
+	NewKeys([]config.VirtualKey{{Name: "a", Key: "sk-gw-a"}, {Name: "b", Key: "sk-gw-a"}})
 }
